@@ -92,11 +92,89 @@ def download(url: str, workdir: Path, source: str, quality: str = DEFAULT_QUALIT
         opts.pop("postprocessor_args")
     if COOKIES[source]:
         opts["cookiefile"] = str(COOKIES[source])
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True) or {}
     exts = {".mp3"} if audio_only else {".mp4", ".mov", ".webm", ".mkv"}
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True) or {}
+    except yt_dlp.utils.DownloadError as e:
+        if source != "x":
+            raise
+        # o X vive bloqueando o acesso sem login (principalmente de IP de datacenter).
+        # Plano B: APIs públicas do fxtwitter/vxtwitter, que devolvem o link direto do MP4.
+        log.warning("yt-dlp falhou no X (%s); tentando o plano B", str(e)[:200])
+        try:
+            return _x_fallback(url, workdir, quality, audio_only)
+        except Exception as e2:
+            log.warning("plano B do X também falhou: %s", e2)
+            raise e
     files = sorted(p for p in workdir.iterdir() if p.suffix.lower() in exts)
     return files, _post_info(info, source, url)
+
+
+# ---------------------------------------------------------------- plano B pro X
+
+_UA = {"User-Agent": "Mozilla/5.0 (compatible; superchoquebot/1.0)"}
+
+
+def _http_json(url: str) -> dict:
+    import urllib.request
+    with urllib.request.urlopen(urllib.request.Request(url, headers=_UA), timeout=20) as r:
+        return json.loads(r.read().decode())
+
+
+def _http_download(url: str, dest: Path) -> None:
+    import shutil as _sh
+    import urllib.request
+    with urllib.request.urlopen(urllib.request.Request(url, headers=_UA), timeout=60) as r, dest.open("wb") as f:
+        _sh.copyfileobj(r, f, 1 << 20)
+
+
+def _x_videos_from_apis(status_id: str) -> tuple[list[dict], dict]:
+    """[(url, height)] dos vídeos + texto/autor, pelo fxtwitter e, se falhar, vxtwitter."""
+    errors = []
+    try:
+        t = _http_json(f"https://api.fxtwitter.com/status/{status_id}").get("tweet") or {}
+        vids = [{"url": v["url"], "height": v.get("height") or 0}
+                for v in (t.get("media") or {}).get("videos", []) if v.get("url")]
+        if vids:
+            author = (t.get("author") or {}).get("screen_name", "")
+            return vids, {"text": t.get("text", ""), "author": author}
+    except Exception as e:
+        errors.append(f"fx: {e}")
+    try:
+        t = _http_json(f"https://api.vxtwitter.com/Twitter/status/{status_id}")
+        vids = [{"url": m["url"], "height": (m.get("size") or {}).get("height") or 0}
+                for m in t.get("media_extended", []) if m.get("type") in ("video", "gif") and m.get("url")]
+        if vids:
+            return vids, {"text": t.get("text", ""), "author": t.get("user_screen_name", "")}
+    except Exception as e:
+        errors.append(f"vx: {e}")
+    raise RuntimeError("sem vídeo nas APIs: " + "; ".join(errors))
+
+
+def _x_fallback(url: str, workdir: Path, quality: str, audio_only: bool) -> tuple[list[Path], dict]:
+    m = re.search(r"/status/(\d+)", url)
+    if not m:
+        raise RuntimeError("link sem id do post")
+    vids, meta = _x_videos_from_apis(m.group(1))
+    files = []
+    for i, v in enumerate(vids):
+        f = workdir / f"x_{i}.mp4"
+        _http_download(v["url"], f)
+        if audio_only:
+            mp3 = f.with_suffix(".mp3")
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(f), "-vn", "-c:a", "libmp3lame",
+                            "-b:a", "192k", str(mp3)], check=True, capture_output=True)
+            f.unlink(missing_ok=True)
+            f = mp3
+        files.append(f)
+        if audio_only:
+            break  # áudio: só o primeiro vídeo
+    text = re.sub(r"\s*https://t\.co/\w+\s*$", "", meta.get("text") or "").strip()
+    handle = f"@{meta['author']}" if meta.get("author") else ""
+    post = {"text": text, "author": handle, "url": url,
+            "title": text.split("\n")[0][:80] or f"Vídeo de {handle or 'X'}"}
+    return files, post
 
 
 def _post_info(info: dict, source: str, url: str) -> dict:
