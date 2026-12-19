@@ -303,3 +303,27 @@ def daily_series(days: int = 30) -> list[dict]:
                 row[k] = row.get(k, 0) + v
         out.append(row)
     return out
+
+
+
+# ---------------------------------------------------------------- saúde dos downloads
+# Guarda o resultado dos últimos downloads por fonte (memória). Se começar a falhar em sequência,
+# geralmente é o site mudando algo: o alerta manda atualizar o yt-dlp (rodar o workflow Deploy).
+FAIL_STREAK = int(os.environ.get("ALERT_DOWNLOAD_FAIL_STREAK", "4"))
+_outcomes: dict[str, deque] = defaultdict(lambda: deque(maxlen=20))
+_last_dl_alert: dict[str, float] = {}
+
+
+def record_outcome(source: str, ok: bool) -> str | None:
+    """Registra sucesso/falha de um download. Devolve o texto do alerta quando for hora de avisar."""
+    dq = _outcomes[source]
+    dq.append(ok)
+    streak = 0
+    for v in reversed(dq):
+        if v:
+            break
+        streak += 1
+    if streak >= FAIL_STREAK and time.time() - _last_dl_alert.get(source, 0) > 6 * 3600:
+        _last_dl_alert[source] = time.time()
+        return source
+    return None
