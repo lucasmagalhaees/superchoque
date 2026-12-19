@@ -13,6 +13,7 @@ import backup
 import jobq
 import jobs
 import monitor
+import follows
 import groups
 import podcast
 import tools
@@ -51,6 +52,7 @@ async def post_init(app) -> None:
     asyncio.get_running_loop().create_task(jobs.weekly_report_loop(app))
     asyncio.get_running_loop().create_task(jobs.heartbeat_loop())
     asyncio.get_running_loop().create_task(backup.backup_loop(app))
+    asyncio.get_running_loop().create_task(follows.follow_loop(app))
     await jobq.resume(app.bot)  # retoma o que um deploy/restart interrompeu
     # menu de comandos do "/": usuários veem o básico, o admin vê tudo
     from telegram import BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat
@@ -63,6 +65,8 @@ async def post_init(app) -> None:
         BotCommand("buscar", "Buscar nos vídeos já baixados"),
         BotCommand("salvos", "Seus vídeos salvos"),
         BotCommand("favorito", "Grupo favorito (manda dentro do grupo)"),
+        BotCommand("seguir", "Seguir canal do YouTube (Shorts novos chegam sozinhos)"),
+        BotCommand("seguindo", "Canais que você segue"),
         BotCommand("cota", "Quanto você já usou"),
         BotCommand("ajuda", "Comandos e dicas"),
     ]
@@ -119,9 +123,11 @@ def main() -> None:
     app.add_handler(CommandHandler("buscar", only_allowed(tools.cmd_search)))
     app.add_handler(CommandHandler("salvos", only_allowed(tools.cmd_saved)))
     app.add_handler(CommandHandler("favorito", groups.cmd_favorite))  # funciona no grupo e no privado
+    app.add_handler(CommandHandler("seguir", only_allowed(need_perm("yt", follows.cmd_follow))))
+    app.add_handler(CommandHandler("seguindo", only_allowed(follows.cmd_following)))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     # botões dos usuários (qualidade, só o áudio, pro feed) antes do roteador geral
-    app.add_handler(CallbackQueryHandler(on_media_button, pattern=r"^(q|va|vf|uq|uc|uf|fg|gf|st|sv|rs|sr|sp):"))
+    app.add_handler(CallbackQueryHandler(on_media_button, pattern=r"^(q|va|vf|uq|uc|uf|fg|gf|st|sv|rs|sr|sp|un):"))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(CommandHandler("feed", only_allowed(need_perm("audio", feedui.cmd_feed))))
     app.add_handler(CommandHandler("feedlimpar", only_allowed(need_perm("audio", podcast.cmd_feed_clear))))
