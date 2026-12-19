@@ -1,0 +1,843 @@
+"""Feed RSS privado: o usuário manda um áudio pro bot e ele aparece no app de podcast."""
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+import time
+import uuid
+from datetime import datetime, timezone
+from email.utils import format_datetime
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+from aiohttp import web
+from telegram import Update
+from telegram.ext import ContextTypes
+
+import jobq
+import stats
+
+log = logging.getLogger("x-video-bot.podcast")
+
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
+MEDIA_DIR = DATA_DIR / "podcast"
+STATE_FILE = DATA_DIR / "podcast.json"
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+DEFAULT_TTL = float(os.environ.get("FEED_TTL_DAYS", "7"))  # 0 = nunca expira (padrão; o /admin muda)
+LOCK_MINUTES = float(os.environ.get("FEED_LOCK_MINUTES", "15"))  # janela do "1 dispositivo por vez"
+MAX_EPISODES = int(os.environ.get("FEED_MAX_EPISODES", "30"))  # por usuário
+LOCAL_API = bool(os.environ.get("TELEGRAM_API_ID") and os.environ.get("TELEGRAM_API_HASH"))
+# download: 20 MB na API pública, 2 GB no Local Bot API Server
+MAX_DOWNLOAD = (2000 if LOCAL_API else 20) * 1024 * 1024
+PART_MINUTES = float(os.environ.get("FEED_PART_MINUTES", "60"))  # 0 = não corta
+# Recodifica pra MP3 leve (voz não precisa de 192 kbps): arquivo ~3x menor, começa a tocar bem mais rápido.
+# "0" = mantém o original.
+FEED_BITRATE = os.environ.get("FEED_BITRATE", "64k")
+FEED_CHANNELS = os.environ.get("FEED_CHANNELS", "1")  # 1 = mono (voz), 2 = estéreo
+_TRANSCODE_SEM = asyncio.Semaphore(1)  # 1 recodificação por vez (CPU pequena)
+PORT = int(os.environ.get("PORT", "8080"))
+
+EXT_BY_MIME = {
+    "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/mp4": "m4a", "audio/x-m4a": "m4a",
+    "audio/aac": "aac", "audio/ogg": "ogg", "audio/opus": "opus", "audio/wav": "wav",
+    "audio/x-wav": "wav", "audio/flac": "flac",
+}
+MIME_BY_EXT = {v: k for k, v in EXT_BY_MIME.items()} | {"mp3": "audio/mpeg", "m4a": "audio/mp4"}
+
+# estado: {"tokens": {uid: token}, "episodes": {uid: [ {id, title, file, mime, size, duration, ts} ]}}
+_state: dict = {"tokens": {}, "episodes": {}}
+
+
+def _load() -> None:
+    global _state
+    try:
+        _state = json.loads(STATE_FILE.read_text())
+    except FileNotFoundError:
+        pass
+    _state.setdefault("tokens", {})
+    _state.setdefault("episodes", {})
+    _state.setdefault("settings", {})
+
+
+# ---------------------------------------------------------------- configurações (mudam pelo /admin)
+
+# Por usuário: _state["user_settings"][uid] = {"ttl_days": .., "single_device": ..}
+# Sem configuração própria, vale o padrão global (_state["settings"] ou o fly.toml).
+
+def _us(uid) -> dict:
+    return _state.setdefault("user_settings", {}).setdefault(str(uid), {})
+
+
+def ttl_days(uid) -> float:
+    default = _state.get("settings", {}).get("ttl_days", DEFAULT_TTL)
+    return float(_state.get("user_settings", {}).get(str(uid), {}).get("ttl_days", default))
+
+
+def set_ttl_days(uid, days: float) -> None:
+    _us(uid)["ttl_days"] = days
+    _save()
+    cleanup()
+
+
+def single_device(uid) -> bool:
+    default = _state.get("settings", {}).get("single_device", False)
+    return bool(_state.get("user_settings", {}).get(str(uid), {}).get("single_device", default))
+
+
+def toggle_single_device(uid) -> bool:
+    _us(uid)["single_device"] = not single_device(uid)
+    _save()
+    return single_device(uid)
+
+
+def feed_info(uid) -> dict:
+    eps = _state["episodes"].get(str(uid), [])
+    return {"count": len(eps), "bytes": sum(e.get("size", 0) for e in eps)}
+
+
+def _save() -> None:
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(_state, ensure_ascii=False, indent=1))
+    tmp.replace(STATE_FILE)
+
+
+def _token(uid: int) -> str:
+    key = str(uid)
+    if key not in _state["tokens"]:
+        _state["tokens"][key] = secrets.token_urlsafe(18)
+        _save()
+    return _state["tokens"][key]
+
+
+def _uid_by_token(token: str) -> str | None:
+    for uid, t in _state["tokens"].items():
+        if secrets.compare_digest(t, token):
+            return uid
+    return None
+
+
+def feed_url(uid: int) -> str:
+    return f"{PUBLIC_URL}/feed/{_token(uid)}.xml"
+
+
+def _delete_episode(uid: str, ep: dict) -> None:
+    (MEDIA_DIR / uid / ep["file"]).unlink(missing_ok=True)
+
+
+def cleanup() -> int:
+    """Apaga episódios vencidos (prazo de cada usuário). Devolve quantos apagou."""
+    removed = 0
+    for uid, eps in _state["episodes"].items():
+        ttl = ttl_days(uid)
+        if ttl <= 0:
+            continue
+        cutoff = time.time() - ttl * 86400
+        keep = []
+        for ep in eps:
+            if ep["ts"] < cutoff and not ep.get("pinned"):
+                _delete_episode(uid, ep)
+                removed += 1
+            else:
+                keep.append(ep)
+        _state["episodes"][uid] = keep
+    if removed:
+        _save()
+        log.info("limpeza: %d episódio(s) vencido(s) apagado(s)", removed)
+    return removed
+
+
+def _ttl_txt(uid) -> str:
+    t = ttl_days(uid)
+    return "fica até sair pelo limite de episódios" if t <= 0 else f"some em {t:g} dias"
+
+
+def _find_dup(uid: str, key: str, value: str) -> dict | None:
+    return next((e for e in _state["episodes"].get(uid, []) if e.get(key) == value), None)
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _dup_msg(ep: dict) -> str:
+    title = ep["title"].split(" (parte ")[0]
+    return f"♻️ Esse áudio já tá no seu feed: “{title[:80]}”. Não adicionei de novo."
+
+
+def _clean_filename(name: str) -> str:
+    base = name.rsplit(".", 1)[0] if "." in name else name
+    base = re.sub(r"[_]+", " ", base)
+    return re.sub(r"\s+", " ", base).strip()
+
+
+def read_tags(path: Path) -> dict:
+    """Lê as tags do arquivo (ID3 do MP3, tags do M4A/OGG...): título, artista, álbum."""
+    try:
+        import mutagen
+        f = mutagen.File(path, easy=True)
+    except Exception:
+        return {}
+    if not f or not f.tags:
+        return {}
+    first = lambda k: (f.tags.get(k) or [""])[0].strip()
+    return {"title": first("title"), "artist": first("artist"), "album": first("album")}
+
+
+def pick_title(caption: str | None, tags: dict, file_name: str, tg_title: str | None) -> str:
+    """Ordem: título da tag do arquivo > nome do arquivo > legenda da mensagem > data.
+    (A legenda só entra quando o áudio não tem tag nem nome, ex.: voice.)"""
+    return (
+        tags.get("title")
+        or (tg_title or "").strip()
+        or _clean_filename(file_name)
+        or (caption or "").strip()
+        or datetime.now(timezone.utc).astimezone().strftime("Áudio de %d/%m %H:%M")
+    )
+
+
+def probe_duration(path: Path) -> float:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True,
+    )
+    try:
+        return float(out.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+def optimize_audio(src: Path, workdir: Path, progress=None) -> Path:
+    """MP3 leve, sem capa embutida (capa no começo do arquivo atrasa o play) e com cabeçalho no início.
+    progress(frac) é chamado com 0..1 enquanto roda (de outra thread)."""
+    out = workdir / "optimized.mp3"
+    total = probe_duration(src) or 0
+    cmd = ["ffmpeg", "-v", "error", "-nostats", "-progress", "pipe:1", "-y", "-i", str(src),
+           "-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-b:a", FEED_BITRATE,
+           "-compression_level", "7",  # encoder mais rápido (CPU shared do Fly é limitada)
+           "-ac", FEED_CHANNELS, "-ar", "44100", "-map_metadata", "-1", "-write_xing", "1", str(out)]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    for line in proc.stdout:
+        if progress and total and line.startswith("out_time_us="):
+            try:
+                progress(min(1.0, int(line.split("=")[1]) / 1e6 / total))
+            except ValueError:
+                pass
+    err = proc.stderr.read()
+    if proc.wait() != 0:
+        raise RuntimeError(f"ffmpeg falhou: {err[-300:]}")
+    return out
+
+
+def bar(frac: float, width: int = 12) -> str:
+    n = int(round(frac * width))
+    return "▓" * n + "░" * (width - n) + f" {frac * 100:.0f}%"
+
+
+async def run_with_progress(fn, render, edit, interval: float = 3.0):
+    """Roda fn(progress_cb) numa thread e atualiza a mensagem (edit) a cada `interval` s
+    com render(frac). Telegram limita edições, por isso não é a cada %."""
+    state = {"frac": 0.0}
+    loop = asyncio.get_running_loop()
+    task = loop.run_in_executor(None, fn, lambda f: state.__setitem__("frac", f))
+    last = None
+    while not task.done():
+        await asyncio.sleep(interval)
+        text = render(state["frac"])
+        if text != last and edit:
+            try:
+                await edit(text)
+                last = text
+            except Exception:
+                pass
+    return await task
+
+
+def split_audio(src: Path, workdir: Path, ext: str) -> list[Path]:
+    """Corta em partes de PART_MINUTES sem recodificar (rápido e sem perder qualidade).
+    Só corta se passar de 1,25x o tamanho da parte, pra não sobrar um pedacinho no fim."""
+    dur = probe_duration(src)
+    part = PART_MINUTES * 60
+    if part <= 0 or dur <= part * 1.25:
+        return [src]
+    pattern = workdir / f"part_%03d.{ext}"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-i", str(src), "-map", "0:a", "-c", "copy",
+         "-f", "segment", "-segment_time", str(int(part)), "-reset_timestamps", "1", str(pattern)],
+        check=True, capture_output=True,
+    )
+    parts = sorted(workdir.glob(f"part_*.{ext}"))
+    return [p for p in parts if p.stat().st_size > 0] or [src]
+
+
+# ---------------------------------------------------------------- Telegram
+
+def set_owner(uid: str, user) -> None:
+    """Nome do feed = @ de quem mandou (ou o nome, se não tiver @). Atualiza a capa se mudou."""
+    owner = f"@{user.username}" if getattr(user, "username", None) else (getattr(user, "full_name", "") or uid)
+    if _state.setdefault("owners", {}).get(uid) != owner or not (USER_COVERS_DIR / f"{uid}.jpg").exists():
+        _state["owners"][uid] = owner
+        _save()
+        try:
+            asyncio.get_running_loop().create_task(refresh_user_cover(uid))
+        except RuntimeError:
+            pass
+
+
+async def on_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    import users
+    msg = update.message
+    media = msg.audio or msg.voice or msg.document
+    uid = str(update.effective_user.id)
+    if not users.can(update.effective_user.id, "audio"):
+        await msg.reply_text("🔒 Você não tem permissão pra mandar podcasts.")
+        return
+    blocked = users.quota_block(update.effective_user.id)
+    if blocked:
+        await msg.reply_text(blocked)
+        return
+    reason = stats.hit(update.effective_user.id)
+    if reason:
+        alert = context.application.bot_data.get("alert_spam") if context else None
+        if alert:
+            await alert(context, update.effective_user, reason)
+
+    if media.file_size and media.file_size > MAX_DOWNLOAD:
+        mb = media.file_size / 1024 / 1024
+        await msg.reply_text(
+            f"😕 Esse áudio tem {mb:.0f} MB e o limite do bot é {MAX_DOWNLOAD // 1024 // 1024} MB."
+            + ("" if LOCAL_API else "\nDica: converte pra MP3 mono 32 kbps (cabe ~1h20) e manda de novo.")
+        )
+        return
+
+    mime = getattr(media, "mime_type", None) or "audio/mpeg"
+    name = getattr(media, "file_name", None) or ""
+    ext = EXT_BY_MIME.get(mime) or (name.rsplit(".", 1)[-1].lower() if "." in name else "mp3")
+    mime = MIME_BY_EXT.get(ext, mime)
+    set_owner(uid, update.effective_user)
+
+    # repetido? 1º pelo id único do arquivo no Telegram (pega encaminhamento), sem nem baixar
+    unique = getattr(media, "file_unique_id", None)
+    dup = unique and _find_dup(uid, "src", unique)
+    if dup:
+        await msg.reply_text(_dup_msg(dup))
+        return
+
+    status = await msg.reply_text("🎧 Baixando…")
+    payload = {"uid": uid, "chat_id": msg.chat_id, "status_id": status.message_id, "file_id": media.file_id,
+               "unique": unique, "ext": ext, "mime": mime, "name": name, "caption": msg.caption,
+               "tg_title": getattr(media, "title", None), "duration": getattr(media, "duration", 0) or 0}
+    await jobq.run("podcast_tg", context.bot, payload)
+
+
+async def _job_podcast_tg(bot, p: dict, resumed: bool) -> None:
+    """Baixa o áudio do Telegram e põe no feed. Retomável: o file_id continua valendo depois do deploy."""
+    async def edit(text, **kw):
+        try:
+            await bot.edit_message_text(text, chat_id=p["chat_id"], message_id=p["status_id"], **kw)
+        except Exception:
+            pass
+    if resumed:
+        await edit("♻️ O bot reiniciou no meio; retomando esse áudio…")
+    workdir = Path(tempfile.mkdtemp(prefix="pod_"))
+    src = workdir / f"original.{p['ext']}"
+    try:
+        tg_file = await bot.get_file(p["file_id"], read_timeout=600)
+        await tg_file.download_to_drive(src, read_timeout=600)
+        if LOCAL_API and tg_file.file_path and Path(tg_file.file_path).is_absolute():
+            Path(tg_file.file_path).unlink(missing_ok=True)  # cópia do servidor local, não precisa mais
+        tags = await asyncio.to_thread(read_tags, src)
+        title = pick_title(p.get("caption"), tags, p.get("name") or "", p.get("tg_title"))
+        text = await ingest(p["uid"], src, workdir, p["ext"], p["mime"], title, edit,
+                            unique=p.get("unique"), duration=p.get("duration") or 0)
+        await edit(text, disable_web_page_preview=True)
+    except Exception:
+        log.exception("falha ao processar áudio de %s", p["uid"])
+        await edit("❌ Não consegui processar esse áudio.")
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+async def ingest(uid: str, src: Path, workdir: Path, ext: str, mime: str, title: str, edit,
+                 unique: str | None = None, duration: int = 0) -> str:
+    """Põe um arquivo de áudio no feed: checa repetido, otimiza, corta em partes, salva.
+    edit(texto) atualiza a mensagem de status. Devolve o texto final pra mostrar."""
+    uid = str(uid)
+    # repetido pelo conteúdo (pega o mesmo arquivo reenviado do zero)
+    sha = await asyncio.to_thread(_sha256, src)
+    dup = _find_dup(uid, "sha", sha)
+    if dup:
+        return _dup_msg(dup)
+    if FEED_BITRATE != "0":
+        if _TRANSCODE_SEM.locked():
+            await edit(f"⏳ Na fila pra otimizar “{title[:60]}”…")
+        async with _TRANSCODE_SEM:
+            head = f"⚙️ Otimizando “{title[:60]}” pra tocar rápido…"
+            await edit(f"{head}\n{bar(0)}")
+            src_in = src
+            src = await run_with_progress(
+                lambda cb: optimize_audio(src_in, workdir, cb), lambda f: f"{head}\n{bar(f)}", edit)
+        ext, mime = "mp3", "audio/mpeg"
+    await edit(f"✂️ Preparando “{title[:60]}”…")
+    parts = await asyncio.to_thread(split_audio, src, workdir, ext)
+
+    eps = _state["episodes"].setdefault(uid, [])
+    base_ts = time.time()
+    total = len(parts)
+    for i, part in enumerate(parts, 1):
+        ep_id = uuid.uuid4().hex[:12]
+        dest = MEDIA_DIR / uid / f"{ep_id}.{ext}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(part), dest)
+        dur = duration
+        if total > 1 or not dur:
+            dur = int(await asyncio.to_thread(probe_duration, dest))
+        eps.append({
+            "id": ep_id,
+            "title": (f"{title[:180]} (parte {i}/{total})" if total > 1 else title[:200]),
+            "file": dest.name, "mime": mime, "size": dest.stat().st_size, "duration": dur,
+            # parte 1 com a data mais antiga: no app a ordem fica certinha
+            "ts": base_ts + i,
+            "src": unique, "sha": sha,  # pra detectar repetido
+            "opt": FEED_BITRATE != "0",
+        })
+    stats.record(int(uid), "audio", sum(e["size"] for e in eps[-total:]))
+    prune(uid)
+    _save()
+
+    text = f"✅ “{title[:80]}” tá no seu feed ({_ttl_txt(uid)})."
+    if total > 1:
+        text = f"✅ “{title[:80]}” entrou no feed em {total} partes de ~{PART_MINUTES:g} min ({_ttl_txt(uid)})."
+    # link do feed sempre junto
+    text += f"\n\n🎧 Seu feed: {feed_url(int(uid))}"
+    if len(eps) == total:  # primeira vez: explica como assinar
+        text += ("\n\nAdiciona esse link no app de podcast (uma vez só). Overcast/Pocket Casts: "
+                 "“adicionar por URL”. Apple Podcasts: Biblioteca → … → Seguir por URL.")
+    return text
+
+
+async def cmd_feed_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    n = clear_feed(update.effective_user.id)
+    await update.message.reply_text(f"🗑️ Feed limpo ({n} episódio(s) apagado(s)). O link continua o mesmo.")
+
+
+async def cmd_feed_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    url = reset_token(update.effective_user.id)
+    await update.message.reply_text(
+        f"🔑 Link novo (o antigo parou de funcionar):\n{url}\n\nTroca no app de podcast.",
+        disable_web_page_preview=True,
+    )
+
+
+# ---------------------------------------------------------------- HTTP
+
+def _cover_tag(uid: str, token: str, title: str) -> str:
+    """Capa do feed: foto do Telegram da pessoa; se não tiver (ou for privada), a foto do bot."""
+    ucov = USER_COVERS_DIR / f"{uid}.jpg"
+    if ucov.exists():
+        url = f"{PUBLIC_URL}/cover/{token}.jpg?v={int(ucov.stat().st_mtime)}"
+    elif COVER_FILE.exists():
+        url = f"{PUBLIC_URL}/cover.jpg?v={_cover_version}"
+    else:
+        return ""
+    return (f"<itunes:image href=\"{escape(url)}\"/>"
+            f"<image><url>{escape(url)}</url><title>{escape(title)}</title>"
+            f"<link>{escape(PUBLIC_URL)}</link></image>")
+
+
+def _rss(uid: str, token: str, owner: str) -> str:
+    title = f"Feed de {owner}" if owner else "Meu feed"
+    items = []
+    for ep in reversed(_state["episodes"].get(uid, [])):
+        url = f"{PUBLIC_URL}/media/{token}/{ep['file']}"
+        pub = format_datetime(datetime.fromtimestamp(ep["ts"], timezone.utc))
+        dur = int(ep.get("duration") or 0)
+        items.append(
+            "<item>"
+            f"<title>{escape(ep['title'])}</title>"
+            f"<guid isPermaLink=\"false\">{ep['id']}</guid>"
+            f"<pubDate>{pub}</pubDate>"
+            f"<enclosure url=\"{escape(url)}\" length=\"{ep['size']}\" type=\"{ep['mime']}\"/>"
+            + (f"<itunes:duration>{dur}</itunes:duration>" if dur else "")
+            + "</item>"
+        )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">'
+        "<channel>"
+        f"<title>{escape(title)}</title>"
+        f"<link>{escape(PUBLIC_URL)}</link>"
+        f"<description>Áudios que {escape(owner)} mandou pro bot no Telegram (feed privado).</description>"
+        "<language>pt-br</language>"
+        f"<itunes:author>{escape(owner)}</itunes:author>"
+        + _cover_tag(uid, token, title)
+        + 
+        "<itunes:block>Yes</itunes:block>"
+        + "".join(items)
+        + "</channel></rss>"
+    )
+
+
+async def http_feed(request: web.Request) -> web.Response:
+    token = request.match_info["token"]
+    uid = _uid_by_token(token)
+    if not uid:
+        raise web.HTTPNotFound()
+    return web.Response(
+        text=_rss(uid, token, _state.get("owners", {}).get(uid) or ""),
+        content_type="application/rss+xml", charset="utf-8",
+    )
+
+
+# token -> {"ip": ..., "seen": ts}  (memória; reinício zera)
+_active: dict[str, dict] = {}
+_last_share_alert: dict[str, float] = {}
+_tg_app = None  # Application do bot, pra mandar alerta pro admin
+
+
+def _client_ip(request: web.Request) -> str:
+    # atrás do proxy do Fly o IP real vem nesse header
+    return request.headers.get("Fly-Client-IP") or request.remote or "?"
+
+
+async def _alert_share(uid: str, ip_old: str, ip_new: str) -> None:
+    now = time.time()
+    if now - _last_share_alert.get(uid, 0) < 1800 or not _tg_app:
+        return
+    _last_share_alert[uid] = now
+    admin = int(os.environ.get("ADMIN_CHAT_ID", "0"))
+    names = _tg_app.bot_data.get("names", lambda: {})()
+    try:
+        await _tg_app.bot.send_message(
+            admin,
+            f"🔒 Feed usado em 2 lugares ao mesmo tempo\n👤 {names.get(int(uid), uid)}\n"
+            f"IP em uso: {ip_old}\nBarrado: {ip_new}\n\n"
+            "Pode ser link compartilhado (ou só o celular trocando de Wi-Fi pra 4G).",
+        )
+    except Exception:
+        log.warning("não consegui mandar alerta de compartilhamento")
+
+
+async def http_media(request: web.Request) -> web.StreamResponse:
+    token, fname = request.match_info["token"], request.match_info["fname"]
+    uid = _uid_by_token(token)
+    ep = next((e for e in _state["episodes"].get(uid or "", []) if e["file"] == fname), None)
+    if not ep:
+        raise web.HTTPNotFound()
+
+    # 1 dispositivo por vez: outro IP só entra depois de LOCK_MINUTES sem uso do atual
+    ip, now = _client_ip(request), time.time()
+    ua = request.headers.get("User-Agent", "")
+    log.info("media %s uid=%s ip=%s range=%s ua=%s", fname, uid, ip,
+             request.headers.get("Range", "-"), ua[:60])
+    if single_device(uid):
+        # "aparelho" = app/sistema (User-Agent). Assim o mesmo celular trocando de IPv4 pra IPv6
+        # ou de Wi-Fi pra 4G não é barrado; outro aparelho/app no mesmo período é.
+        device = ua or ip
+        cur = _active.get(token)
+        if cur and cur["device"] != device and now - cur["seen"] < LOCK_MINUTES * 60:
+            stats.record_blocked(int(uid))
+            await _alert_share(uid, cur["ip"], ip)
+            raise web.HTTPForbidden(text="Esse feed já está em uso em outro dispositivo.")
+        _active[token] = {"device": device, "ip": ip, "seen": now}
+    # contabiliza o tráfego de saída (aproximado pelo pedaço pedido)
+    if request.method == "GET":
+        size = ep["size"]
+        try:
+            rng = request.http_range
+            start = rng.start or 0
+            stop = size if rng.stop is None else min(rng.stop, size)
+            served = -start if start < 0 else max(0, stop - start)
+        except ValueError:
+            served = size
+        stats.record_served(int(uid), served)
+    # FileResponse já trata Range (os apps de podcast pulam pro meio do arquivo)
+    return web.FileResponse(MEDIA_DIR / uid / fname, headers={"Content-Type": ep["mime"]})
+
+
+# ---------------------------------------------------------------- capa = foto do bot
+
+COVER_FILE = DATA_DIR / "cover.jpg"
+USER_COVERS_DIR = DATA_DIR / "covers"
+_cover_version = 0
+
+
+async def refresh_cover() -> None:
+    """Baixa a foto de perfil do bot pra usar como capa dos feeds."""
+    global _cover_version
+    if not _tg_app:
+        return
+    try:
+        bot = _tg_app.bot
+        photos = await bot.get_user_profile_photos(bot.id, limit=1)
+        if not photos.total_count:
+            return
+        biggest = photos.photos[0][-1]
+        f = await bot.get_file(biggest.file_id)
+        COVER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = COVER_FILE.with_suffix(".tmp")
+        await f.download_to_drive(tmp)
+        tmp.replace(COVER_FILE)
+        _cover_version = int(time.time())
+        log.info("capa do feed atualizada (%dx%d)", biggest.width, biggest.height)
+    except Exception:
+        log.warning("não consegui baixar a foto do bot pra capa", exc_info=True)
+
+
+async def refresh_user_cover(uid) -> bool:
+    """Baixa a foto de perfil do Telegram da pessoa pra capa do feed dela.
+    Sem foto (ou foto privada pra bots): apaga a capa própria e o feed usa a do bot."""
+    if not _tg_app:
+        return False
+    dest = USER_COVERS_DIR / f"{uid}.jpg"
+    try:
+        photos = await _tg_app.bot.get_user_profile_photos(int(uid), limit=1)
+        if not photos.total_count:
+            dest.unlink(missing_ok=True)
+            return False
+        biggest = photos.photos[0][-1]
+        f = await _tg_app.bot.get_file(biggest.file_id)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(".tmp")
+        await f.download_to_drive(tmp)
+        tmp.replace(dest)
+        return True
+    except Exception:
+        log.warning("não consegui baixar a foto de %s", uid, exc_info=True)
+        return False
+
+
+async def http_user_cover(request: web.Request) -> web.StreamResponse:
+    uid = _uid_by_token(request.match_info["token"])
+    path = USER_COVERS_DIR / f"{uid}.jpg" if uid else None
+    if not path or not path.exists():
+        raise web.HTTPNotFound()
+    return web.FileResponse(path, headers={"Content-Type": "image/jpeg", "Cache-Control": "max-age=86400"})
+
+
+async def http_cover(request: web.Request) -> web.StreamResponse:
+    if not COVER_FILE.exists():
+        raise web.HTTPNotFound()
+    return web.FileResponse(COVER_FILE, headers={"Content-Type": "image/jpeg", "Cache-Control": "max-age=86400"})
+
+
+async def http_health(request: web.Request) -> web.Response:
+    return web.Response(text="ok")
+
+
+async def _cleanup_loop() -> None:
+    n = 0
+    while True:
+        if n % 24 == 0:  # capas: no início e depois 1x por dia
+            await refresh_cover()
+            for uid in list(_state.get("owners", {})):
+                await refresh_user_cover(uid)
+        n += 1
+        try:
+            cleanup()
+        except Exception:
+            log.exception("erro na limpeza")
+        await asyncio.sleep(3600)
+
+
+def _migrate_optimized_urls() -> None:
+    """Uma vez só: episódios otimizados antes da correção ficaram com o mesmo endereço do arquivo
+    antigo (o app guardava o tamanho velho e travava). Dá um endereço novo pra eles."""
+    st = _state.setdefault("settings", {})
+    if st.get("migr_urls_v1"):
+        return
+    n = 0
+    for uid, eps in _state["episodes"].items():
+        for ep in eps:
+            if ep.get("opt") and ep["file"] == f"{ep['id']}.mp3":
+                old = MEDIA_DIR / uid / ep["file"]
+                new_name = f"{ep['id']}-{int(time.time())}.mp3"
+                if old.exists():
+                    old.rename(MEDIA_DIR / uid / new_name)
+                    ep["file"] = new_name
+                    n += 1
+    st["migr_urls_v1"] = True
+    _save()
+    if n:
+        log.info("migração: %d episódio(s) otimizado(s) ganharam endereço novo", n)
+
+
+EXTRA_SETUP: list = []  # outros módulos penduram rotas aqui (ex.: painel web)
+
+
+async def start_server(_app=None) -> None:
+    """Sobe o servidor HTTP e a limpeza periódica (chamado no post_init do bot)."""
+    global _tg_app
+    _tg_app = _app
+    _load()
+    _migrate_optimized_urls()
+    if not PUBLIC_URL:
+        log.warning("PUBLIC_URL não definido: os links do feed vão sair quebrados")
+    web_app = web.Application()
+    web_app.add_routes([
+        web.get("/feed/{token}.xml", http_feed),
+        web.get("/media/{token}/{fname}", http_media),
+        web.get("/health", http_health),
+        web.get("/cover.jpg", http_cover),
+        web.get("/cover/{token}.jpg", http_user_cover),
+    ])
+    for setup in EXTRA_SETUP:
+        setup(web_app)
+    runner = web.AppRunner(web_app, access_log=None)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+    asyncio.get_running_loop().create_task(_cleanup_loop())
+    log.info("feed RSS no ar na porta %d (%s)", PORT, PUBLIC_URL or "sem PUBLIC_URL")
+
+
+# ---------------------------------------------------------------- usado pelo painel do admin
+
+def reset_token(uid) -> str:
+    _state["tokens"].pop(str(uid), None)
+    _save()
+    return feed_url(int(uid))
+
+
+def clear_feed(uid) -> int:
+    eps = _state["episodes"].pop(str(uid), [])
+    for ep in eps:
+        _delete_episode(str(uid), ep)
+    _save()
+    return len(eps)
+
+
+def pending_optimize(uid) -> int:
+    return sum(1 for e in _state["episodes"].get(str(uid), []) if not e.get("opt"))
+
+
+async def optimize_existing(uid, edit=None) -> tuple[int, int]:
+    """Recodifica episódios antigos (de antes da otimização). Devolve (quantos, MB economizados).
+    edit(texto): coroutine pra atualizar a mensagem de progresso."""
+    uid = str(uid)
+    done, saved = 0, 0
+    todo = [e for e in _state["episodes"].get(uid, [])
+            if not e.get("opt") and FEED_BITRATE != "0" and (MEDIA_DIR / uid / e["file"]).exists()]
+    for i, ep in enumerate(todo):
+        path = MEDIA_DIR / uid / ep["file"]
+        workdir = Path(tempfile.mkdtemp(prefix="opt_"))
+
+        def render(f, i=i, ep=ep):
+            return (f"⚙️ Otimizando episódio {i + 1} de {len(todo)}\n“{ep['title'][:60]}”\n"
+                    f"{bar(f)}\n\nTotal: {bar((i + f) / len(todo))}")
+        try:
+            if _TRANSCODE_SEM.locked() and edit:
+                try:
+                    await edit("⏳ Na fila: outra otimização tá rodando, já começo…")
+                except Exception:
+                    pass
+            async with _TRANSCODE_SEM:
+                if edit:
+                    try:
+                        await edit(render(0))
+                    except Exception:
+                        pass
+                out = await run_with_progress(lambda cb: optimize_audio(path, workdir, cb), render, edit)
+            # nome NOVO: app que guardou o tamanho antigo do arquivo não fica pedindo pedaço que não existe
+            new_name = f"{ep['id']}-{int(time.time())}.mp3"
+            dest = MEDIA_DIR / uid / new_name
+            before = ep["size"]
+            shutil.move(str(out), dest)
+            if dest != path:
+                path.unlink(missing_ok=True)
+            ep.update(file=new_name, mime="audio/mpeg", size=dest.stat().st_size, opt=True)
+            saved += before - ep["size"]
+            done += 1
+            _save()
+        except Exception:
+            log.exception("falha ao otimizar %s", ep["file"])
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+    return done, saved // (1024 * 1024)
+
+
+# ---------------------------------------------------------------- episódio a episódio
+
+def prune(uid) -> None:
+    """Passou do limite: sai o mais antigo que não estiver fixado."""
+    eps = _state["episodes"].get(str(uid), [])
+    while len(eps) > MAX_EPISODES:
+        victim = next((e for e in eps if not e.get("pinned")), None)
+        if not victim:
+            break
+        eps.remove(victim)
+        _delete_episode(str(uid), victim)
+
+
+def list_episodes(uid) -> list[dict]:
+    """Mais novo primeiro."""
+    return list(reversed(_state["episodes"].get(str(uid), [])))
+
+
+def get_episode(uid, ep_id: str) -> dict | None:
+    return next((e for e in _state["episodes"].get(str(uid), []) if e["id"] == ep_id), None)
+
+
+def delete_episode(uid, ep_id: str) -> bool:
+    eps = _state["episodes"].get(str(uid), [])
+    ep = get_episode(uid, ep_id)
+    if not ep:
+        return False
+    eps.remove(ep)
+    _delete_episode(str(uid), ep)
+    _save()
+    return True
+
+
+def rename_episode(uid, ep_id: str, title: str) -> bool:
+    ep = get_episode(uid, ep_id)
+    if not ep:
+        return False
+    ep["title"] = title.strip()[:200]
+    _save()
+    return True
+
+
+def toggle_pin(uid, ep_id: str) -> bool:
+    """Fixado = não expira e não sai pelo limite de episódios."""
+    ep = get_episode(uid, ep_id)
+    if not ep:
+        return False
+    ep["pinned"] = not ep.get("pinned", False)
+    _save()
+    return ep["pinned"]
+
+
+def expires_in_days(uid, ep: dict) -> float | None:
+    ttl = ttl_days(uid)
+    if ttl <= 0 or ep.get("pinned"):
+        return None
+    return max(0.0, (ep["ts"] + ttl * 86400 - time.time()) / 86400)
+
+
+async def _job_optimize(bot, p: dict, resumed: bool) -> None:
+    """Otimiza os episódios antigos de p["uid"] e mostra o progresso pra p["chat_id"]."""
+    who = p.get("label") or ""
+    prog = await bot.send_message(
+        p["chat_id"], ("♻️ O bot reiniciou no meio; retomando a otimização…" if resumed
+                       else f"⚙️ Começando a otimização{who}…"))
+    n, mb = await optimize_existing(p["uid"], edit=prog.edit_text)
+    try:
+        await prog.edit_text(f"✅ Otimizei {n} episódio(s){who} (economizou {mb} MB).\n"
+                             "Atualiza o feed no app e, se tinha baixado algum, apaga o download e baixa de novo.")
+    except Exception:
+        pass
+    await bot.send_message(p["chat_id"], "✅ Otimização terminou.")
+
+
+jobq.register("podcast_tg", _job_podcast_tg)
+jobq.register("optimize", _job_optimize)

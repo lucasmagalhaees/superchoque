@@ -1,0 +1,504 @@
+"""Handlers dos usuários: /start, /ajuda e links do X/Shorts."""
+import asyncio
+import logging
+import shutil
+import tempfile
+import time
+from pathlib import Path
+
+import yt_dlp
+from telegram import Update
+from telegram.constants import ChatAction
+from telegram.ext import ContextTypes
+
+import feedui
+import jobq
+import stats
+from admin import _btn, _kb, alert_spam, post_to_channel, request_access
+from config import ADMIN_ID, COOLDOWN, MAX_BYTES
+from downloader import (
+    COOKIES, DEFAULT_QUALITY, QUALITIES, SHRINK_SEM, cache_drop, cache_get, cache_key, cache_put, download,
+    find_links, link_get, link_id, make_caption, make_thumb, shrink, video_meta,
+)
+from users import (
+    PERM_KINDS, SETTINGS, can, get_pref, is_allowed, quota_block, quota_text, remember_name, set_pref,
+)
+
+log = logging.getLogger("x-video-bot.handlers")
+
+_last_request: dict[int, float] = {}
+
+
+
+
+# ---------------------------------------------------------------- bot
+
+def need_perm(kind: str, fn):
+    """Handler que exige uma permissão específica (ex.: comandos do feed exigem 'audio')."""
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not can(update.effective_user.id, kind):
+            await update.message.reply_text(f"🔒 Você não tem permissão pra: {PERM_KINDS[kind]}.")
+            return
+        await fn(update, context)
+    return wrapper
+
+
+def only_allowed(fn):
+    """Libera o handler só pra quem tá aprovado; os outros caem no pedido de acesso."""
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.effective_chat.type != "private":
+            return
+        if not is_allowed(update.effective_user.id):
+            await request_access(update, context)
+            return
+        remember_name(update.effective_user)
+        await fn(update, context)
+    return wrapper
+
+
+def help_text(uid: int, bot_username: str = "") -> str:
+    lines = ["🤖 O que eu faço", ""]
+    if can(uid, "x"):
+        lines.append("🐦 Manda o link de um post do X/Twitter → te devolvo o vídeo")
+    if can(uid, "yt"):
+        lines.append("▶️ Manda o link de um YouTube Shorts → te devolvo o vídeo")
+    if can(uid, "x") or can(uid, "yt"):
+        lines += [
+            f"💬 Em qualquer conversa: digita @{bot_username or 'bot'} + o link → manda o vídeo ali mesmo",
+            "🎵 Embaixo de cada vídeo: “Só o áudio” (MP3) e “Pro feed”",
+            "/qualidade — 480p, 720p, melhor ou perguntar sempre",
+        ]
+    lines.append("/cota — quanto você já usou")
+    if can(uid, "audio"):
+        lines += [
+            "🎧 Manda um arquivo de áudio → entra no seu feed de podcast privado",
+            "",
+            "Feed:",
+            "/feed — link, episódios (renomear, 📌 fixar, apagar)",
+            "/feednovo — gera link novo (o antigo para)",
+            "/feedlimpar — apaga todos os episódios",
+        ]
+    if uid == ADMIN_ID:
+        lines += [
+            "",
+            "👑 Admin:",
+            "/admin — painel com tudo",
+            "/usuarios — aprovar, permissões, cota, remover",
+            "/web — painel web (link de acesso)",
+            "/backup — backup dos dados agora",
+            "/feeds — feed de cada pessoa (prazo, 🔒, link)",
+            "/stats — uso por pessoa",
+            "/custos — custo do Fly no mês",
+            "/sistema — CPU, RAM e disco",
+            "/canal — canal pros disparos",
+        ]
+    return "\n".join(lines)
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_allowed(update.effective_user.id):
+        await request_access(update, context)
+        return
+    remember_name(update.effective_user)
+    await update.message.reply_text(help_text(update.effective_user.id, context.bot.username))
+
+
+def _quality_for(uid: int) -> str:
+    return get_pref(uid, "quality", DEFAULT_QUALITY)
+
+
+async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_chat.type != "private":
+        return
+    if not is_allowed(update.effective_user.id):
+        await request_access(update, context)
+        return
+    remember_name(update.effective_user)
+    if await feedui.on_rename_text(update, context):
+        return
+    text = update.message.text or update.message.caption or ""
+    links = find_links(text)
+    if not links:
+        await update.message.reply_text("Não achei link do X/Twitter nem de YouTube Shorts aí.")
+        return
+
+    user_id = update.effective_user.id
+    await alert_spam(context, update.effective_user, stats.hit(user_id, len(links)))
+    now = time.monotonic()
+    wait = COOLDOWN - (now - _last_request.get(user_id, -COOLDOWN))
+    if wait > 0:
+        await alert_spam(context, update.effective_user, stats.throttled(user_id))
+        await update.message.reply_text(f"⏳ Calma aí, tenta de novo em {int(wait) + 1}s.")
+        return
+    _last_request[user_id] = now
+
+    denied = {s for s, _ in links if not can(user_id, s)}
+    if denied:
+        nomes = ", ".join(PERM_KINDS[s] for s in denied)
+        await update.message.reply_text(f"🔒 Você não tem permissão pra: {nomes}.")
+    links = [(s, u) for s, u in links if s not in denied]
+
+    for source, url in links:
+        blocked = quota_block(user_id)
+        if blocked:
+            await update.message.reply_text(blocked)
+            return
+        quality = _quality_for(user_id)
+        if quality == "ask":  # pergunta a qualidade com botões
+            lid = link_id(url, source)
+            rows = [[_btn(label, f"q:{lid}:{q}") for q, label in QUALITIES.items()],
+                    [_btn("🎵 Só o áudio", f"va:{lid}")]]
+            await update.message.reply_text("Qual qualidade?", reply_markup=_kb(rows),
+                                            reply_to_message_id=update.message.message_id)
+            continue
+        status = await update.message.reply_text("⏬ Baixando…")
+        await jobq.run("video", context.bot, {
+            "chat_id": update.effective_chat.id, "user_id": user_id, "url": url, "source": source,
+            "quality": quality, "reply_to": update.message.message_id, "status_id": status.message_id})
+
+
+def _video_kb(user_id: int, url: str, source: str):
+    """Botões embaixo do vídeo: só o áudio, pro feed e (admin) postar no canal."""
+    lid = link_id(url, source)
+    row = [_btn("🎵 Só o áudio", f"va:{lid}")]
+    if can(user_id, "audio"):
+        row.append(_btn("🎧 Pro feed", f"vf:{lid}"))
+    rows = [row]
+    if user_id == ADMIN_ID and SETTINGS.get("channel_id") and not SETTINGS.get("channel_auto"):
+        rows.append([_btn("📢 Postar no canal", "cp")])
+    return _kb(rows)
+
+
+def _status_editor(bot, chat_id, status_id):
+    async def edit(text, **kw):
+        if not status_id:
+            return
+        try:
+            await bot.edit_message_text(text, chat_id=chat_id, message_id=status_id, **kw)
+        except Exception:
+            pass
+    return edit
+
+
+async def _job_video(bot, p: dict, resumed: bool) -> None:
+    edit = _status_editor(bot, p["chat_id"], p.get("status_id"))
+    user_id, url, source = p["user_id"], p["url"], p["source"]
+    if resumed:
+        await edit("♻️ O bot reiniciou no meio; retomando esse vídeo…")
+    try:
+        sent = await deliver(bot, p["chat_id"], url, source, user_id, p.get("quality", DEFAULT_QUALITY),
+                             edit=edit, reply_to=p.get("reply_to"), kb=_video_kb(user_id, url, source))
+        if not sent:
+            await edit("Esse post não tem vídeo (ou não consegui achar).")
+            return
+        if p.get("status_id"):
+            try:
+                await bot.delete_message(p["chat_id"], p["status_id"])
+            except Exception:
+                pass
+        if user_id == ADMIN_ID and SETTINGS.get("channel_id") and SETTINGS.get("channel_auto"):
+            for m in sent:
+                try:
+                    await post_to_channel(bot, m.chat_id, m.message_id)
+                except Exception:
+                    log.exception("falha no disparo automático")
+    except yt_dlp.utils.DownloadError as e:
+        log.warning("falha no download %s: %s", url, e)
+        stats.record_error(user_id)
+        env = "X_COOKIES" if source == "x" else "YT_COOKIES"
+        hint = "" if COOKIES[source] else f"\nSe precisa de login, configura o {env}."
+        await edit(f"❌ Não rolou baixar.{hint}")
+    except Exception:
+        log.exception("erro inesperado em %s", url)
+        stats.record_error(user_id)
+        await edit("❌ Deu ruim aqui, olha os logs.")
+
+
+async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, quality: str = DEFAULT_QUALITY,
+                  edit=None, reply_to: int | None = None, kb=None, silent: bool = False) -> list:
+    """Manda o(s) vídeo(s) do link pro chat, com o texto do post na legenda. Usa o cache (file_id)
+    se já baixou antes; senão baixa, comprime se precisar, manda e guarda no cache."""
+    common = dict(supports_streaming=True, reply_to_message_id=reply_to, reply_markup=kb,
+                  disable_notification=silent, read_timeout=300, write_timeout=600)
+    key = cache_key(url, quality)
+    cached = cache_get(key)
+    if cached:
+        try:
+            msgs = []
+            for i, fid in enumerate(cached["ids"]):
+                cap = cached.get("caption") if i == 0 else None
+                msgs.append(await bot.send_video(chat_id, video=fid, caption=cap, **common))
+                stats.record(user_id, source, 0)  # reenvio pelo Telegram: sem tráfego nosso
+            return msgs
+        except Exception:
+            log.warning("cache inválido pra %s, baixando de novo", key)
+            cache_drop(key)
+
+    await bot.send_chat_action(chat_id, ChatAction.UPLOAD_VIDEO)
+    workdir = Path(tempfile.mkdtemp(prefix="xvid_"))
+    try:
+        files, post = await asyncio.to_thread(download, url, workdir, source, quality)
+        caption = make_caption(post)
+        msgs = []
+        for f in files:
+            if f.stat().st_size > MAX_BYTES:
+                if edit and SHRINK_SEM.locked():
+                    await edit("🗜️ Vídeo grande, na fila pra comprimir…")
+                async with SHRINK_SEM:
+                    if edit:
+                        await edit("🗜️ Vídeo grande, comprimindo…")
+                    f = await asyncio.to_thread(shrink, f)
+            if f.stat().st_size > MAX_BYTES:
+                if edit:
+                    await bot.send_message(chat_id, "Mesmo comprimido passou do limite 😕")
+                continue
+            size = f.stat().st_size
+            meta = await asyncio.to_thread(video_meta, f)  # sem isso o Telegram distorce vídeo vertical
+            thumb = await asyncio.to_thread(make_thumb, f)
+            cap = caption if not msgs else None  # legenda só no primeiro (álbum de vários vídeos)
+            with f.open("rb") as fh:
+                if thumb:
+                    with thumb.open("rb") as th:
+                        m = await bot.send_video(chat_id, video=fh, thumbnail=th, caption=cap, **meta, **common)
+                else:
+                    m = await bot.send_video(chat_id, video=fh, caption=cap, **meta, **common)
+            msgs.append(m)
+            stats.record(user_id, source, size)
+        cache_put(key, {"ids": [m.video.file_id for m in msgs if m.video], "caption": caption, "post": post})
+        return msgs
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- só o áudio / pro feed
+
+async def _job_audio(bot, p: dict, resumed: bool) -> None:
+    """Extrai o áudio do vídeo e manda como MP3 (com título e autor)."""
+    chat_id, user_id, url, source = p["chat_id"], p["user_id"], p["url"], p["source"]
+    edit = _status_editor(bot, chat_id, p.get("status_id"))
+    if resumed:
+        await edit("♻️ O bot reiniciou no meio; retomando o áudio…")
+    key = cache_key(url, "audio")
+    cached = cache_get(key)
+    try:
+        if cached:
+            await bot.send_audio(chat_id, audio=cached["ids"][0], caption=cached.get("caption"),
+                                 reply_to_message_id=p.get("reply_to"))
+            stats.record(user_id, "mp3", 0)
+        else:
+            await bot.send_chat_action(chat_id, ChatAction.UPLOAD_VOICE)
+            workdir = Path(tempfile.mkdtemp(prefix="xaud_"))
+            try:
+                files, post = await asyncio.to_thread(download, url, workdir, source, "audio", True)
+                if not files:
+                    await edit("Não achei áudio nesse post.")
+                    return
+                f = files[0]
+                caption = make_caption(post)
+                with f.open("rb") as fh:
+                    m = await bot.send_audio(
+                        chat_id, audio=fh, caption=caption, title=post.get("title")[:64],
+                        performer=(post.get("author") or "")[:64], filename=f"{post.get('title')[:50]}.mp3",
+                        reply_to_message_id=p.get("reply_to"), read_timeout=300, write_timeout=600)
+                stats.record(user_id, "mp3", f.stat().st_size)
+                if m.audio:
+                    cache_put(key, {"ids": [m.audio.file_id], "caption": caption, "post": post})
+            finally:
+                shutil.rmtree(workdir, ignore_errors=True)
+        if p.get("status_id"):
+            try:
+                await bot.delete_message(chat_id, p["status_id"])
+            except Exception:
+                pass
+    except Exception:
+        log.exception("falha ao extrair áudio de %s", url)
+        stats.record_error(user_id)
+        await edit("❌ Não consegui tirar o áudio desse vídeo.")
+
+
+async def _job_to_feed(bot, p: dict, resumed: bool) -> None:
+    """Extrai o áudio do vídeo e põe no feed de podcast da pessoa."""
+    import podcast
+    chat_id, user_id, url, source = p["chat_id"], p["user_id"], p["url"], p["source"]
+    edit = _status_editor(bot, chat_id, p.get("status_id"))
+    if resumed:
+        await edit("♻️ O bot reiniciou no meio; retomando…")
+    workdir = Path(tempfile.mkdtemp(prefix="xfeed_"))
+    try:
+        await edit("🎧 Tirando o áudio pro seu feed…")
+        files, post = await asyncio.to_thread(download, url, workdir, source, "audio", True)
+        if not files:
+            await edit("Não achei áudio nesse post.")
+            return
+        title = post.get("title") or "Áudio"
+        if post.get("author"):
+            title = f"{title} — {post['author']}"
+        text = await podcast.ingest(str(user_id), files[0], workdir, "mp3", "audio/mpeg", title, edit,
+                                    unique=f"url:{url}")
+        await edit(text, disable_web_page_preview=True)
+    except Exception:
+        log.exception("falha ao mandar %s pro feed", url)
+        stats.record_error(user_id)
+        await edit("❌ Não consegui mandar esse áudio pro feed.")
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+async def on_media_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Botões dos usuários: qualidade (q:), só o áudio (va:), pro feed (vf:), preferência (uq:)."""
+    import podcast
+    q = update.callback_query
+    uid = update.effective_user.id
+    if not is_allowed(uid):
+        await q.answer("Sem acesso.", show_alert=True)
+        return
+    kind, *rest = q.data.split(":")
+
+    if kind == "uq":  # /qualidade
+        set_pref(uid, "quality", rest[0])
+        await q.answer("Salvo!")
+        text, kb = quality_page(uid)
+        try:
+            await q.edit_message_text(text, reply_markup=kb)
+        except Exception:
+            pass
+        return
+
+    link = link_get(rest[0])
+    if not link:
+        await q.answer("Esse botão expirou. Manda o link de novo.", show_alert=True)
+        return
+    url, source = link["url"], link["source"]
+    perm = "audio" if kind == "vf" else source
+    if not can(uid, perm):
+        await q.answer(f"🔒 Sem permissão pra {PERM_KINDS[perm]}.", show_alert=True)
+        return
+    blocked = quota_block(uid)
+    if blocked:
+        await q.answer(blocked, show_alert=True)
+        return
+    await q.answer()
+    chat_id = q.message.chat_id
+    reply_to = q.message.message_id
+
+    if kind == "q":  # escolheu a qualidade
+        try:
+            await q.edit_message_text(f"⏬ Baixando em {QUALITIES.get(rest[1], rest[1])}…")
+        except Exception:
+            pass
+        await jobq.run("video", context.bot, {
+            "chat_id": chat_id, "user_id": uid, "url": url, "source": source, "quality": rest[1],
+            "reply_to": None, "status_id": q.message.message_id})
+    elif kind == "va":
+        status = await context.bot.send_message(chat_id, "🎵 Tirando o áudio…", reply_to_message_id=reply_to)
+        await jobq.run("audio", context.bot, {
+            "chat_id": chat_id, "user_id": uid, "url": url, "source": source,
+            "reply_to": reply_to, "status_id": status.message_id})
+    elif kind == "vf":
+        podcast.set_owner(str(uid), update.effective_user)
+        status = await context.bot.send_message(chat_id, "🎧 Preparando pro feed…", reply_to_message_id=reply_to)
+        await jobq.run("to_feed", context.bot, {
+            "chat_id": chat_id, "user_id": uid, "url": url, "source": source, "status_id": status.message_id})
+
+
+# ---------------------------------------------------------------- /qualidade e /cota
+
+def quality_page(uid: int):
+    cur = _quality_for(uid)
+    opts = list(QUALITIES.items()) + [("ask", "❓ Perguntar sempre")]
+    rows = [[_btn(("● " if cur == k else "") + label, f"uq:{k}")] for k, label in opts]
+    label = dict(opts).get(cur, cur)
+    return (f"🎬 Qualidade dos vídeos: {label}\n\n"
+            "Mais qualidade = arquivo maior (demora mais e gasta mais dados)."), _kb(rows)
+
+
+async def cmd_quality(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text, kb = quality_page(update.effective_user.id)
+    await update.message.reply_text(text, reply_markup=kb)
+
+
+async def cmd_quota(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
+    if uid == ADMIN_ID:
+        await update.message.reply_text("👑 Admin não tem cota.\n" + quota_text(uid))
+        return
+    await update.message.reply_text(quota_text(uid))
+
+
+jobq.register("video", _job_video)
+jobq.register("audio", _job_audio)
+jobq.register("to_feed", _job_to_feed)
+
+
+# ---------------------------------------------------------------- modo inline
+# @superchoquebot <link> em qualquer conversa. Vídeo já em cache aparece na hora;
+# senão o bot baixa em segundo plano e pede pra tentar de novo em alguns segundos.
+
+_inline_jobs: set[str] = set()
+
+
+async def on_inline(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    from telegram import InlineQueryResultArticle, InlineQueryResultCachedVideo, InputTextMessageContent
+    iq = update.inline_query
+    uid = iq.from_user.id
+    if not is_allowed(uid):
+        await iq.answer([], cache_time=0, is_personal=True,
+                        button=_switch_pm("🔒 Pedir acesso ao bot", "start"))
+        return
+    links = find_links(iq.query or "")
+    if not links:
+        await iq.answer([], cache_time=0, is_personal=True,
+                        button=_switch_pm("Cola um link do X ou de um Shorts", "start"))
+        return
+    source, url = links[0]
+    if not can(uid, source):
+        await iq.answer([], cache_time=0, is_personal=True,
+                        button=_switch_pm(f"🔒 Sem permissão pra {PERM_KINDS[source]}", "start"))
+        return
+    quality = _quality_for(uid)
+    if quality == "ask":
+        quality = DEFAULT_QUALITY
+    key = cache_key(url, quality)
+    cached = cache_get(key)
+    if cached:
+        results = [InlineQueryResultCachedVideo(
+            id=f"{i}", video_file_id=fid, title=(cached.get("post") or {}).get("title") or f"🎬 Vídeo {i + 1}",
+            caption=cached.get("caption") if i == 0 else None)
+            for i, fid in enumerate(cached["ids"])]
+        await iq.answer(results, cache_time=300, is_personal=True)
+        stats.record(uid, source, 0)
+        return
+    blocked = quota_block(uid)
+    if blocked:
+        await iq.answer([], cache_time=0, is_personal=True, button=_switch_pm("📏 Cota esgotada", "start"))
+        return
+
+    # não tá no cache: baixa em segundo plano (manda pro chat privado da pessoa pra ganhar o file_id)
+    if key not in _inline_jobs:
+        _inline_jobs.add(key)
+
+        async def _job():
+            try:
+                msgs = await deliver(context.bot, uid, url, source, uid, quality, silent=True)
+                for m in msgs:  # só queria o file_id; tira do chat
+                    try:
+                        await m.delete()
+                    except Exception:
+                        pass
+            except Exception:
+                log.exception("inline: falha ao baixar %s", url)
+            finally:
+                _inline_jobs.discard(key)
+        asyncio.get_running_loop().create_task(_job())
+
+    await iq.answer(
+        [InlineQueryResultArticle(
+            id="wait", title="⏳ Preparando o vídeo…",
+            description="Leva uns segundos. Apaga um caractere e digita de novo pra aparecer.",
+            input_message_content=InputTextMessageContent(url))],
+        cache_time=0, is_personal=True)
+
+
+def _switch_pm(text: str, param: str):
+    from telegram import InlineQueryResultsButton
+    return InlineQueryResultsButton(text=text, start_parameter=param)

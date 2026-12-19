@@ -1,0 +1,138 @@
+"""Superchoque bot: ponto de entrada. Registra os handlers e sobe o bot (polling) + servidor do feed."""
+import asyncio
+import logging
+
+from telegram import Update
+from telegram.ext import (
+    Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler, InlineQueryHandler,
+    MessageHandler, filters,
+)
+
+import feedui
+import backup
+import jobq
+import jobs
+import monitor
+import podcast
+import web  # noqa: F401  (registra as rotas do painel web no servidor do feed)
+from admin import admin_cmd, alert_spam, cmd_backup, cmd_channel, cmd_restore, on_button, on_my_chat_member
+from config import ADMIN_ID, DATA_DIR, LOCAL_API, LOCAL_API_URL, TOKEN
+from handlers import (
+    cmd_quality, cmd_quota, handle, help_text, need_perm, on_inline, on_media_button, only_allowed, start,
+)
+from users import USERS, _names, can
+
+log = logging.getLogger("x-video-bot")
+
+
+
+def logout_cloud_once() -> None:
+    """Antes de usar o servidor local, o bot precisa sair da API pública (uma vez só)."""
+    marker = DATA_DIR / ".cloud_logged_out"
+    if marker.exists():
+        return
+    import urllib.error
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"https://api.telegram.org/bot{TOKEN}/logOut", timeout=20) as r:
+            log.info("logOut da API pública: %s", r.read().decode())
+    except urllib.error.HTTPError as e:
+        # 401 = já tinha saído antes; tudo certo
+        log.info("logOut da API pública respondeu %s (ok se já tinha saído)", e.code)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("ok")
+
+
+async def post_init(app) -> None:
+    await podcast.start_server(app)
+    asyncio.get_running_loop().create_task(monitor.run(app))
+    asyncio.get_running_loop().create_task(jobs.weekly_report_loop(app))
+    asyncio.get_running_loop().create_task(jobs.heartbeat_loop())
+    asyncio.get_running_loop().create_task(backup.backup_loop(app))
+    await jobq.resume(app.bot)  # retoma o que um deploy/restart interrompeu
+    # menu de comandos do "/": usuários veem o básico, o admin vê tudo
+    from telegram import BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat
+    user_cmds = [
+        BotCommand("start", "Começar / como usar"),
+        BotCommand("feed", "Seu feed de podcast (link e episódios)"),
+        BotCommand("feednovo", "Gerar link novo do feed"),
+        BotCommand("feedlimpar", "Apagar todos os episódios do feed"),
+        BotCommand("qualidade", "Qualidade dos vídeos"),
+        BotCommand("cota", "Quanto você já usou"),
+        BotCommand("ajuda", "Comandos e dicas"),
+    ]
+    admin_cmds = user_cmds + [
+        BotCommand("admin", "👑 Painel do admin"),
+        BotCommand("usuarios", "👥 Usuários e permissões"),
+        BotCommand("feeds", "🎧 Feeds de todo mundo"),
+        BotCommand("stats", "📊 Métricas de uso"),
+        BotCommand("custos", "💰 Custos do Fly"),
+        BotCommand("sistema", "🖥️ CPU, RAM e disco"),
+        BotCommand("canal", "📢 Canal pros disparos"),
+        BotCommand("web", "🌐 Link do painel web"),
+        BotCommand("backup", "💾 Backup dos dados agora"),
+    ]
+    try:
+        await app.bot.set_my_commands(user_cmds, scope=BotCommandScopeAllPrivateChats())
+        await app.bot.set_my_commands(admin_cmds, scope=BotCommandScopeChat(ADMIN_ID))
+    except Exception:
+        log.exception("não consegui registrar o menu de comandos")
+
+
+def main() -> None:
+    builder = (
+        Application.builder().token(TOKEN)
+        .read_timeout(60).write_timeout(600).concurrent_updates(True)
+        .post_init(post_init)
+    )
+    if LOCAL_API:
+        logout_cloud_once()
+        builder = (
+            builder.base_url(f"{LOCAL_API_URL}/bot")
+            .base_file_url(f"{LOCAL_API_URL}/file/bot")
+            .local_mode(True)
+        )
+    app = builder.build()
+    app.bot_data["alert_spam"] = alert_spam  # usado pelo podcast.py
+    app.bot_data["can"] = can
+    app.bot_data["names"] = _names  # usado no alerta de feed compartilhado
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("ajuda", only_allowed(
+        lambda u, c: u.message.reply_text(help_text(u.effective_user.id, c.bot.username)))))
+    for cmd, page in (("admin", "home"), ("usuarios", "dash"), ("feeds", "fl"),
+                      ("stats", "stats"), ("custos", "costs"), ("sistema", "sys")):
+        app.add_handler(CommandHandler(cmd, admin_cmd(page)))
+    app.add_handler(CommandHandler("canal", cmd_channel))
+    app.add_handler(CommandHandler("backup", cmd_backup))
+    app.add_handler(CommandHandler("restaurar", cmd_restore))
+    app.add_handler(CommandHandler("web", cmd_web))
+    app.add_handler(CommandHandler("qualidade", only_allowed(cmd_quality)))
+    app.add_handler(CommandHandler("cota", only_allowed(cmd_quota)))
+    app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    # botões dos usuários (qualidade, só o áudio, pro feed) antes do roteador geral
+    app.add_handler(CallbackQueryHandler(on_media_button, pattern=r"^(q|va|vf|uq):"))
+    app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(CommandHandler("feed", only_allowed(need_perm("audio", feedui.cmd_feed))))
+    app.add_handler(CommandHandler("feedlimpar", only_allowed(need_perm("audio", podcast.cmd_feed_clear))))
+    app.add_handler(CommandHandler("feednovo", only_allowed(need_perm("audio", podcast.cmd_feed_new))))
+    # áudio antes do handler de texto/legenda, senão áudio com legenda cai no "não achei link"
+    app.add_handler(MessageHandler(
+        filters.AUDIO | filters.VOICE | filters.Document.AUDIO, only_allowed(podcast.on_audio),
+    ))
+    app.add_handler(InlineQueryHandler(on_inline))
+    app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle))
+    log.info("bot no ar (admin: %s, liberados: %d, api: %s)", ADMIN_ID, len(USERS["approved"]),
+             "local, até 2 GB" if LOCAL_API else "pública, até 20/50 MB")
+    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+
+
+async def cmd_web(update: Update, context) -> None:
+    if update.effective_user.id != ADMIN_ID:
+        return
+    await update.message.reply_text(
+        f"🌐 Painel web (link de uso único, vale 10 min; o login dura 7 dias):\n{web.login_link()}",
+        disable_web_page_preview=True)
+
+
+if __name__ == "__main__":
+    main()

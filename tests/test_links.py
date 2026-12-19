@@ -1,0 +1,49 @@
+from downloader import find_links
+
+
+def test_x_links_normalizados():
+    links = find_links("olha https://fxtwitter.com/fulano/status/123?s=20 e https://x.com/b/status/9")
+    assert links == [("x", "https://x.com/fulano/status/123"), ("x", "https://x.com/b/status/9")]
+
+
+def test_shorts_sim_youtube_normal_nao():
+    text = ("https://youtube.com/shorts/abcDEF12345?si=x "
+            "https://www.youtube.com/watch?v=abcDEF12345 https://youtu.be/abcDEF12345")
+    assert find_links(text) == [("yt", "https://www.youtube.com/shorts/abcDEF12345")]
+
+
+def test_ordem_de_aparicao():
+    links = find_links("https://youtube.com/shorts/aaaaaaaaaaa https://twitter.com/a/status/1")
+    assert [s for s, _ in links] == ["yt", "x"]
+
+
+def test_cache(data_dir):
+    import downloader
+    downloader.cache_put("u1|720", {"ids": ["f1", "f2"], "caption": "c"})
+    assert downloader.cache_get("u1|720")["ids"] == ["f1", "f2"]
+    downloader.cache_drop("u1|720")
+    assert downloader.cache_get("u1|720") is None
+
+
+def test_legenda_e_info_do_tweet():
+    import downloader
+    info = {"_type": "playlist", "entries": [{"description": "Olha isso aqui\nkkk https://t.co/abc123",
+                                               "uploader_id": "fulano"}]}
+    post = downloader._post_info(info, "x", "https://x.com/fulano/status/1")
+    assert post["text"] == "Olha isso aqui\nkkk" and post["author"] == "@fulano"
+    cap = downloader.make_caption(post)
+    assert cap.endswith("— @fulano · https://x.com/fulano/status/1")
+    long = downloader.make_caption({"text": "a" * 2000, "author": "@x", "url": "u"})
+    assert len(long) <= 1024 and "…" in long
+
+
+def test_id_curto_do_link():
+    import downloader
+    lid = downloader.link_id("https://x.com/a/status/9", "x")
+    assert len(lid) == 12 and downloader.link_get(lid)["url"] == "https://x.com/a/status/9"
+
+
+def test_formato_por_qualidade():
+    import downloader
+    assert "height<=480" in downloader._video_format("x", "480")
+    assert "avc1" in downloader._video_format("yt", "720")

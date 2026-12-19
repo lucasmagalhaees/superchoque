@@ -1,0 +1,12 @@
+# flyctl launch added from .gitignore
+**/__pycache__
+**/.venv
+**/.env
+**/cookies.txt
+fly.toml
+.git
+README.md
+
+tests/
+.github/
+requirements-dev.txt
