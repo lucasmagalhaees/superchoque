@@ -47,3 +47,49 @@ def test_formato_por_qualidade():
     import downloader
     assert "height<=480" in downloader._video_format("x", "480")
     assert "avc1" in downloader._video_format("yt", "720")
+
+
+def test_plano_b_do_x_quando_yt_dlp_falha(monkeypatch, tmp_path):
+    import yt_dlp
+
+    import downloader
+
+    class Boom:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_info(self, *a, **k):
+            raise yt_dlp.utils.DownloadError("No video could be found in this tweet")
+
+    monkeypatch.setattr(downloader.yt_dlp, "YoutubeDL", Boom)
+
+    def fake_json(url):
+        assert "api.fxtwitter.com/status/2134064527125750196" in url
+        return {"tweet": {"text": "quando ela tá irritada https://t.co/xyz",
+                          "author": {"screen_name": "ms4nt1cz"},
+                          "media": {"videos": [{"url": "https://video.twimg.com/a.mp4", "height": 1280}]}}}
+    monkeypatch.setattr(downloader, "_http_json", fake_json)
+    monkeypatch.setattr(downloader, "_http_download", lambda u, dest: dest.write_bytes(b"mp4"))
+    url = "https://x.com/ms4nt1cz/status/2134064527125750196/video/1"
+    files, post = downloader.download(url, tmp_path, "x", "1080")
+    assert [f.name for f in files] == ["x_0.mp4"]
+    assert post["author"] == "@ms4nt1cz" and post["text"] == "quando ela tá irritada"
+
+
+def test_plano_b_cai_pro_vxtwitter(monkeypatch):
+    import downloader
+
+    def fake_json(url):
+        if "fxtwitter" in url:
+            raise OSError("fora do ar")
+        return {"text": "oi", "user_screen_name": "b",
+                "media_extended": [{"type": "video", "url": "https://v/b.mp4", "size": {"height": 720}}]}
+    monkeypatch.setattr(downloader, "_http_json", fake_json)
+    vids, meta = downloader._x_videos_from_apis("1")
+    assert vids[0]["url"] == "https://v/b.mp4" and meta["author"] == "b"
