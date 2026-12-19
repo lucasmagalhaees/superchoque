@@ -129,6 +129,16 @@ def feed_url(uid: int) -> str:
 
 def _delete_episode(uid: str, ep: dict) -> None:
     (MEDIA_DIR / uid / ep["file"]).unlink(missing_ok=True)
+    transcript_path(uid, ep["id"]).unlink(missing_ok=True)
+
+
+def transcript_path(uid, ep_id: str) -> Path:
+    return MEDIA_DIR / str(uid) / f"{ep_id}.txt"
+
+
+def get_transcript(uid, ep_id: str) -> str | None:
+    p = transcript_path(uid, ep_id)
+    return p.read_text() if p.exists() else None
 
 
 def cleanup() -> int:
@@ -412,8 +422,10 @@ async def ingest(uid: str, src: Path, workdir: Path, ext: str, mime: str, title:
             "opt": FEED_BITRATE != "0",
         })
     stats.record(int(uid), "audio", sum(e["size"] for e in eps[-total:]))
+    new_ids = [e["id"] for e in eps[-total:]]
     prune(uid)
     _save()
+    schedule_summaries(uid, new_ids)
 
     text = f"✅ “{title[:80]}” tá no seu feed ({_ttl_txt(uid)})."
     if total > 1:
@@ -455,6 +467,14 @@ def _cover_tag(uid: str, token: str, title: str) -> str:
             f"<link>{escape(PUBLIC_URL)}</link></image>")
 
 
+def _summary_text(ep: dict) -> str:
+    s = ep.get("summary") or {}
+    out = s.get("resumo", "")
+    if s.get("capitulos"):
+        out += "\n\n" + "\n".join(f"{c.get('inicio', '')} {c.get('titulo', '')}".strip() for c in s["capitulos"])
+    return out
+
+
 def _rss(uid: str, token: str, owner: str) -> str:
     title = f"Feed de {owner}" if owner else "Meu feed"
     items = []
@@ -469,6 +489,8 @@ def _rss(uid: str, token: str, owner: str) -> str:
             f"<pubDate>{pub}</pubDate>"
             f"<enclosure url=\"{escape(url)}\" length=\"{ep['size']}\" type=\"{ep['mime']}\"/>"
             + (f"<itunes:duration>{dur}</itunes:duration>" if dur else "")
+            + (f"<description>{escape(_summary_text(ep))}</description>"
+               f"<itunes:summary>{escape(_summary_text(ep))}</itunes:summary>" if ep.get("summary") else "")
             + "</item>"
         )
     return (
@@ -841,3 +863,48 @@ async def _job_optimize(bot, p: dict, resumed: bool) -> None:
 
 jobq.register("podcast_tg", _job_podcast_tg)
 jobq.register("optimize", _job_optimize)
+
+
+# ---------------------------------------------------------------- 📝 transcrição + resumo
+
+def schedule_summaries(uid, ep_ids: list[str], chat_id: int | None = None) -> None:
+    """Se a IA tá configurada (e a pessoa não desligou), transcreve e resume em segundo plano."""
+    import ai
+    import users
+    if not ai.enabled() or not users.get_pref(int(uid), "auto_summary", True) or not _tg_app:
+        return
+    for eid in ep_ids:
+        try:
+            asyncio.get_running_loop().create_task(jobq.run(
+                "transcribe", _tg_app.bot, {"uid": str(uid), "ep_id": eid, "chat_id": chat_id or int(uid)}))
+        except RuntimeError:
+            pass
+
+
+async def _job_transcribe(bot, p: dict, resumed: bool) -> None:
+    import ai
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    uid, eid = str(p["uid"]), p["ep_id"]
+    ep = get_episode(uid, eid)
+    if not ep:
+        return
+    try:
+        text = get_transcript(uid, eid)
+        if not text:
+            text = await ai.transcribe(MEDIA_DIR / uid / ep["file"])
+            transcript_path(uid, eid).write_text(text)
+        if not ep.get("summary") and ai.llm_enabled():
+            ep["summary"] = await ai.summarize(ep["title"], text, int(ep.get("duration") or 0))
+            _save()
+        if p.get("chat_id") and ep.get("summary"):
+            await bot.send_message(
+                p["chat_id"], ai.format_summary(ep["title"], ep["summary"]), disable_notification=True,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❓ Perguntar sobre o episódio",
+                                                                         callback_data=f"ep:a:{eid}:0")]]))
+    except Exception:
+        log.exception("falha ao transcrever/resumir %s", eid)
+        if p.get("chat_id"):
+            await bot.send_message(p["chat_id"], f"❌ Não consegui resumir “{ep['title'][:60]}”.")
+
+
+jobq.register("transcribe", _job_transcribe)

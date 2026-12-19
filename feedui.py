@@ -72,6 +72,9 @@ def episode_page(uid: int, ep: dict, page: int) -> tuple[str, InlineKeyboardMark
         [_btn("🗑️ Apagar", f"ep:d:{eid}:{page}")],
         [_btn("⬅️ Voltar", f"epl:{page}")],
     ]
+    import ai
+    if ai.enabled():
+        rows.insert(1, [_btn("📝 Resumo", f"ep:s:{eid}:{page}"), _btn("❓ Perguntar", f"ep:a:{eid}:{page}")])
     return text, InlineKeyboardMarkup(rows)
 
 
@@ -86,6 +89,33 @@ async def _edit(q, page_tuple) -> None:
 async def cmd_feed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text, kb = feed_page(update.effective_user.id)
     await update.message.reply_text(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+async def on_ask_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Se a pessoa tá no meio de um "❓ perguntar", responde com base na transcrição. True = tratou."""
+    eid = context.user_data.pop("ask_ep", None) if context.user_data is not None else None
+    if not eid:
+        return False
+    import ai
+    uid = update.effective_user.id
+    question = (update.message.text or "").strip()
+    if not question or question.lower() in ("cancelar", "/cancelar"):
+        await update.message.reply_text("Pergunta cancelada.")
+        return True
+    ep = podcast.get_episode(uid, eid)
+    text = podcast.get_transcript(uid, eid)
+    if not ep or not text:
+        await update.message.reply_text("Esse episódio não tá mais disponível.")
+        return True
+    msg = await update.message.reply_text("🤔 Pensando…")
+    try:
+        answer = await ai.ask(ep["title"], text, question)
+    except Exception:
+        log.exception("falha ao responder pergunta")
+        answer = "❌ Não consegui responder agora."
+    await msg.edit_text(answer[:4000], reply_markup=InlineKeyboardMarkup([[_btn(
+        "❓ Outra pergunta", f"ep:a:{eid}:0")]]))
+    return True
 
 
 async def on_rename_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -159,6 +189,24 @@ async def on_user_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await _edit(q, (f"🗑️ Apagar “{ep['title'][:60]}”? Não dá pra desfazer.",
                         InlineKeyboardMarkup([[_btn("Sim, apagar", f"ep:D:{eid}:{page}"),
                                                _btn("Cancelar", f"ep:o:{eid}:{page}")]])))
+    elif action == "s":  # 📝 resumo
+        import ai
+        if ep.get("summary"):
+            await q.answer()
+            await context.bot.send_message(uid, ai.format_summary(ep["title"], ep["summary"]),
+                                           reply_markup=InlineKeyboardMarkup([[_btn(
+                                               "❓ Perguntar sobre o episódio", f"ep:a:{eid}:{page}")]]))
+        else:
+            await q.answer("📝 Transcrevendo e resumindo… te mando quando ficar pronto.", show_alert=True)
+            podcast.schedule_summaries(uid, [eid], chat_id=uid)
+    elif action == "a":  # ❓ perguntar
+        if not podcast.get_transcript(uid, eid):
+            await q.answer("Ainda tô transcrevendo esse episódio. Te aviso quando der pra perguntar.", show_alert=True)
+            podcast.schedule_summaries(uid, [eid], chat_id=uid)
+            return
+        context.user_data["ask_ep"] = eid
+        await q.answer()
+        await context.bot.send_message(uid, f"❓ Manda sua pergunta sobre “{ep['title'][:60]}” (ou “cancelar”).")
     elif action == "D":
         podcast.delete_episode(uid, eid)
         await q.answer("🗑️ Apagado")

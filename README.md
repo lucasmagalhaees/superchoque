@@ -47,6 +47,18 @@ Todo dia às 4h o bot manda um `.tar.gz` com os dados (usuários, métricas, fee
 `/backup` gera na hora. Pra restaurar: responde a mensagem do backup com `/restaurar`.
 Os áudios dos feeds não vão no backup; esses ficam nos snapshots diários do volume (`fly volumes snapshots list <id>`).
 
+## 📝 Resumo dos podcasts (opcional)
+
+Com os secrets abaixo, todo episódio novo é transcrito e resumido (resumo + tópicos + capítulos aproximados
+na descrição do feed e no chat), e no `/feed` → episódio dá pra tocar em **❓ Perguntar**:
+
+```bash
+fly secrets set TRANSCRIBE_API_KEY=...   # Groq (padrão) ou outra API de Whisper compatível com OpenAI
+fly secrets set ANTHROPIC_API_KEY=...    # opcional: resumo/perguntas com Claude (senão usa o LLM do Groq)
+```
+
+Cada pessoa pode desligar o resumo automático no `/ajustes`.
+
 ## Modo inline
 
 Uma vez no @BotFather: `/setinline` → escolhe o bot → texto de exemplo (ex.: "link do X ou Shorts").

@@ -87,7 +87,7 @@ def help_text(uid: int, bot_username: str = "") -> str:
             "🎧 Manda um arquivo de áudio → entra no seu feed de podcast privado",
             "",
             "Feed:",
-            "/feed — link, episódios (renomear, 📌 fixar, apagar)",
+            "/feed — link, episódios (renomear, 📌 fixar, apagar, 📝 resumo, ❓ perguntar)",
             "/feednovo — gera link novo (o antigo para)",
             "/feedlimpar — apaga todos os episódios",
         ]
@@ -161,6 +161,8 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     remember_name(update.effective_user)
     if await feedui.on_rename_text(update, context):
+        return
+    if await feedui.on_ask_text(update, context):
         return
     if await tools.maybe_cut(update, context):  # resposta a um vídeo com "0:10-0:25"
         return
@@ -456,6 +458,8 @@ async def on_media_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             set_pref(uid, "caption", rest[0])
         elif kind == "uf" and rest[0] == "auto":
             set_pref(uid, "fav_auto", not get_pref(uid, "fav_auto"))
+        elif kind == "uf" and rest[0] == "sum":
+            set_pref(uid, "auto_summary", not get_pref(uid, "auto_summary", True))
         elif kind == "uf" and rest[0] == "off":
             PREFS.get(str(uid), {}).pop("fav_chat", None)
             PREFS.get(str(uid), {}).pop("fav_auto", None)
@@ -566,6 +570,10 @@ def settings_page(uid: int):
     rows += [[_btn(("● " if cur_q == k else "") + label, f"uq:{k}")] for k, label in q_opts]
     rows += [[_btn("📝 Legenda (vale também pro 📤 e pro @ do bot)", "noop_user")]]
     rows += [[_btn(("● " if cur_c == k else "") + label, f"uc:{k}")] for k, label in CAPTION_MODES.items()]
+    import ai
+    if ai.enabled():
+        on = get_pref(uid, "auto_summary", True)
+        rows += [[_btn(f"📝 Resumir podcasts automático: {'✅' if on else '❌'}", "uf:sum")]]
     fav = groups.favorite(uid)
     if fav:
         auto = bool(get_pref(uid, "fav_auto"))
