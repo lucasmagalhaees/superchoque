@@ -1,6 +1,7 @@
 """Handlers dos usuários: /start, /ajuda e links do X/Shorts."""
 import asyncio
 import logging
+import re
 import shutil
 import tempfile
 import time
@@ -65,7 +66,7 @@ def help_text(uid: int, bot_username: str = "") -> str:
     if can(uid, "x") or can(uid, "yt"):
         lines += [
             f"💬 Em qualquer conversa: digita @{bot_username or 'bot'} + o link → manda o vídeo ali mesmo",
-            "🎵 Embaixo de cada vídeo: “Só o áudio” (MP3) e “Pro feed”",
+            "📤 Embaixo de cada vídeo: “Mandar em outro chat”, “Só o áudio” (MP3) e “Pro feed”",
             "/qualidade — 480p, 720p, melhor ou perguntar sempre",
         ]
     lines.append("/cota — quanto você já usou")
@@ -157,13 +158,17 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "quality": quality, "reply_to": update.message.message_id, "status_id": status.message_id})
 
 
-def _video_kb(user_id: int, url: str, source: str):
-    """Botões embaixo do vídeo: só o áudio, pro feed e (admin) postar no canal."""
+def _video_kb(user_id: int, url: str, source: str, quality: str = DEFAULT_QUALITY):
+    """Botões embaixo do vídeo: mandar em outro chat, só o áudio, pro feed e (admin) postar no canal."""
+    from telegram import InlineKeyboardButton, SwitchInlineQueryChosenChat
     lid = link_id(url, source)
+    # 📤 abre a lista de chats; no escolhido, o modo inline manda o mesmo vídeo (já tá no cache)
+    share = InlineKeyboardButton("📤 Mandar em outro chat", switch_inline_query_chosen_chat=SwitchInlineQueryChosenChat(
+        query=f"{url} #{quality}", allow_user_chats=True, allow_group_chats=True, allow_channel_chats=True))
     row = [_btn("🎵 Só o áudio", f"va:{lid}")]
     if can(user_id, "audio"):
         row.append(_btn("🎧 Pro feed", f"vf:{lid}"))
-    rows = [row]
+    rows = [[share], row]
     if user_id == ADMIN_ID and SETTINGS.get("channel_id") and not SETTINGS.get("channel_auto"):
         rows.append([_btn("📢 Postar no canal", "cp")])
     return _kb(rows)
@@ -187,7 +192,8 @@ async def _job_video(bot, p: dict, resumed: bool) -> None:
         await edit("♻️ O bot reiniciou no meio; retomando esse vídeo…")
     try:
         sent = await deliver(bot, p["chat_id"], url, source, user_id, p.get("quality", DEFAULT_QUALITY),
-                             edit=edit, reply_to=p.get("reply_to"), kb=_video_kb(user_id, url, source))
+                             edit=edit, reply_to=p.get("reply_to"),
+                             kb=_video_kb(user_id, url, source, p.get("quality", DEFAULT_QUALITY)))
         if not sent:
             await edit("Esse post não tem vídeo (ou não consegui achar).")
             return
@@ -455,7 +461,9 @@ async def on_inline(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await iq.answer([], cache_time=0, is_personal=True,
                         button=_switch_pm(f"🔒 Sem permissão pra {PERM_KINDS[source]}", "start"))
         return
-    quality = _quality_for(uid)
+    # o botão 📤 manda "<link> #<qualidade>" pra achar exatamente o vídeo que já foi enviado
+    m = re.search(r"#(\d{3,4})\b", iq.query or "")
+    quality = m.group(1) if m and m.group(1) in QUALITIES else _quality_for(uid)
     if quality == "ask":
         quality = DEFAULT_QUALITY
     key = cache_key(url, quality)
