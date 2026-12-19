@@ -234,6 +234,23 @@ async def _job_video(bot, p: dict, resumed: bool) -> None:
         await edit("❌ Deu ruim aqui, olha os logs.")
 
 
+SOURCE_NAMES = {"x": "X/Twitter", "yt": "YouTube Shorts", "tt": "TikTok", "ig": "Instagram"}
+
+
+async def _download_health(bot, source: str, ok: bool) -> None:
+    """Vários erros seguidos numa fonte = provavelmente o site mudou: avisa o admin."""
+    if stats.record_outcome(source, ok):
+        try:
+            await bot.send_message(
+                ADMIN_ID,
+                f"🚨 Os últimos {stats.FAIL_STREAK} downloads do {SOURCE_NAMES.get(source, source)} falharam.\n"
+                "Geralmente é o site mudando algo e o yt-dlp precisando de atualização.\n\n"
+                "Pra atualizar agora: GitHub → Actions → Deploy → Run workflow "
+                "(o deploy sempre puxa o yt-dlp mais novo; toda segunda isso já roda sozinho).")
+        except Exception:
+            log.warning("não consegui mandar o alerta de downloads")
+
+
 async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, quality: str = DEFAULT_QUALITY,
                   edit=None, reply_to: int | None = None, kb=None, silent: bool = False) -> list:
     """Manda o(s) vídeo(s) do link pro chat, com o texto do post na legenda. Usa o cache (file_id)
@@ -257,7 +274,12 @@ async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, qualit
     await bot.send_chat_action(chat_id, ChatAction.UPLOAD_VIDEO)
     workdir = Path(tempfile.mkdtemp(prefix="xvid_"))
     try:
-        files, post = await asyncio.to_thread(download, url, workdir, source, quality)
+        try:
+            files, post = await asyncio.to_thread(download, url, workdir, source, quality)
+        except Exception:
+            await _download_health(bot, source, False)
+            raise
+        await _download_health(bot, source, True)
         caption = make_caption(post)            # guardada no cache (completa)
         user_caption = caption_for(user_id, post)  # a que vai agora, conforme o ajuste
         msgs = []

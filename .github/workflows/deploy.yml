@@ -5,6 +5,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    - cron: "17 9 * * 1"  # toda segunda ~6h (Brasília): redeploy só pra pegar o yt-dlp novo
 
 concurrency:
   group: deploy
@@ -31,6 +33,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: superfly/flyctl-actions/setup-flyctl@master
-      - run: flyctl deploy --remote-only
+      - run: flyctl deploy --remote-only --build-arg YTDLP_BUST=$(date +%Y%m%d%H%M)
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
