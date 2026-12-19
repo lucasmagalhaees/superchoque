@@ -67,7 +67,7 @@ def help_text(uid: int, bot_username: str = "") -> str:
         lines += [
             f"💬 Em qualquer conversa: digita @{bot_username or 'bot'} + o link → manda o vídeo ali mesmo",
             "📤 Embaixo de cada vídeo: “Mandar em outro chat”, “Só o áudio” (MP3) e “Pro feed”",
-            "/qualidade — 480p, 720p, melhor ou perguntar sempre",
+            "/ajustes — qualidade (480p, 720p, melhor) e legenda (texto do post, só link ou só o vídeo)",
         ]
     lines.append("/cota — quanto você já usou")
     if can(uid, "audio"):
@@ -106,6 +106,20 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 def _quality_for(uid: int) -> str:
     return get_pref(uid, "quality", DEFAULT_QUALITY)
+
+
+CAPTION_MODES = {"full": "📝 Vídeo + texto do post", "link": "🔗 Vídeo + só o link", "none": "🎬 Só o vídeo"}
+
+
+def caption_for(uid: int, post: dict | None, fallback: str | None = None) -> str | None:
+    """Legenda conforme o ajuste da pessoa: texto do post + autor + link, só o link, ou nada."""
+    mode = get_pref(uid, "caption", "full")
+    if mode == "none":
+        return None
+    post = post or {}
+    if mode == "link":
+        return post.get("url") or None
+    return make_caption(post) if post else fallback
 
 
 async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -232,7 +246,7 @@ async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, qualit
         try:
             msgs = []
             for i, fid in enumerate(cached["ids"]):
-                cap = cached.get("caption") if i == 0 else None
+                cap = caption_for(user_id, cached.get("post"), cached.get("caption")) if i == 0 else None
                 msgs.append(await bot.send_video(chat_id, video=fid, caption=cap, **common))
                 stats.record(user_id, source, 0)  # reenvio pelo Telegram: sem tráfego nosso
             return msgs
@@ -244,7 +258,8 @@ async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, qualit
     workdir = Path(tempfile.mkdtemp(prefix="xvid_"))
     try:
         files, post = await asyncio.to_thread(download, url, workdir, source, quality)
-        caption = make_caption(post)
+        caption = make_caption(post)            # guardada no cache (completa)
+        user_caption = caption_for(user_id, post)  # a que vai agora, conforme o ajuste
         msgs = []
         for f in files:
             if f.stat().st_size > MAX_BYTES:
@@ -261,7 +276,7 @@ async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, qualit
             size = f.stat().st_size
             meta = await asyncio.to_thread(video_meta, f)  # sem isso o Telegram distorce vídeo vertical
             thumb = await asyncio.to_thread(make_thumb, f)
-            cap = caption if not msgs else None  # legenda só no primeiro (álbum de vários vídeos)
+            cap = user_caption if not msgs else None  # legenda só no primeiro (álbum de vários vídeos)
             with f.open("rb") as fh:
                 if thumb:
                     with thumb.open("rb") as th:
@@ -288,7 +303,8 @@ async def _job_audio(bot, p: dict, resumed: bool) -> None:
     cached = cache_get(key)
     try:
         if cached:
-            await bot.send_audio(chat_id, audio=cached["ids"][0], caption=cached.get("caption"),
+            await bot.send_audio(chat_id, audio=cached["ids"][0],
+                                 caption=caption_for(user_id, cached.get("post"), cached.get("caption")),
                                  reply_to_message_id=p.get("reply_to"))
             stats.record(user_id, "mp3", 0)
         else:
@@ -303,7 +319,7 @@ async def _job_audio(bot, p: dict, resumed: bool) -> None:
                 caption = make_caption(post)
                 with f.open("rb") as fh:
                     m = await bot.send_audio(
-                        chat_id, audio=fh, caption=caption, title=post.get("title")[:64],
+                        chat_id, audio=fh, caption=caption_for(user_id, post), title=post.get("title")[:64],
                         performer=(post.get("author") or "")[:64], filename=f"{post.get('title')[:50]}.mp3",
                         reply_to_message_id=p.get("reply_to"), read_timeout=300, write_timeout=600)
                 stats.record(user_id, "mp3", f.stat().st_size)
@@ -360,10 +376,13 @@ async def on_media_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     kind, *rest = q.data.split(":")
 
-    if kind == "uq":  # /qualidade
-        set_pref(uid, "quality", rest[0])
+    if kind in ("uq", "uc"):  # /ajustes
+        if kind == "uq":
+            set_pref(uid, "quality", rest[0])
+        elif rest[0] in CAPTION_MODES:
+            set_pref(uid, "caption", rest[0])
         await q.answer("Salvo!")
-        text, kb = quality_page(uid)
+        text, kb = settings_page(uid)
         try:
             await q.edit_message_text(text, reply_markup=kb)
         except Exception:
@@ -409,18 +428,30 @@ async def on_media_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 # ---------------------------------------------------------------- /qualidade e /cota
 
-def quality_page(uid: int):
-    cur = _quality_for(uid)
-    opts = list(QUALITIES.items()) + [("ask", "❓ Perguntar sempre")]
-    rows = [[_btn(("● " if cur == k else "") + label, f"uq:{k}")] for k, label in opts]
-    label = dict(opts).get(cur, cur)
-    return (f"🎬 Qualidade dos vídeos: {label}\n\n"
-            "Mais qualidade = arquivo maior (demora mais e gasta mais dados)."), _kb(rows)
+def settings_page(uid: int):
+    """/ajustes: qualidade dos vídeos e legenda."""
+    cur_q = _quality_for(uid)
+    q_opts = list(QUALITIES.items()) + [("ask", "❓ Perguntar sempre")]
+    cur_c = get_pref(uid, "caption", "full")
+    rows = [[_btn("🎬 Qualidade", "noop_user")]]
+    rows += [[_btn(("● " if cur_q == k else "") + label, f"uq:{k}")] for k, label in q_opts]
+    rows += [[_btn("📝 Legenda (vale também pro 📤 e pro @ do bot)", "noop_user")]]
+    rows += [[_btn(("● " if cur_c == k else "") + label, f"uc:{k}")] for k, label in CAPTION_MODES.items()]
+    text = (f"⚙️ Ajustes\n\n🎬 Qualidade: {dict(q_opts).get(cur_q, cur_q)}\n"
+            f"📝 Legenda: {CAPTION_MODES.get(cur_c, cur_c)}\n\n"
+            "Mais qualidade = arquivo maior (demora mais e gasta mais dados).")
+    return text, _kb(rows)
 
 
-async def cmd_quality(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    text, kb = quality_page(update.effective_user.id)
+quality_page = settings_page  # compat
+
+
+async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text, kb = settings_page(update.effective_user.id)
     await update.message.reply_text(text, reply_markup=kb)
+
+
+cmd_quality = cmd_settings
 
 
 async def cmd_quota(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -471,7 +502,7 @@ async def on_inline(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if cached:
         results = [InlineQueryResultCachedVideo(
             id=f"{i}", video_file_id=fid, title=(cached.get("post") or {}).get("title") or f"🎬 Vídeo {i + 1}",
-            caption=cached.get("caption") if i == 0 else None)
+            caption=caption_for(uid, cached.get("post"), cached.get("caption")) if i == 0 else None)
             for i, fid in enumerate(cached["ids"])]
         await iq.answer(results, cache_time=300, is_personal=True)
         stats.record(uid, source, 0)
