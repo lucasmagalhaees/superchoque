@@ -18,7 +18,7 @@ import stats
 from admin import _btn, _kb, alert_spam, post_to_channel, request_access
 from config import ADMIN_ID, COOLDOWN, MAX_BYTES
 from downloader import (
-    COOKIES, DEFAULT_QUALITY, QUALITIES, SHRINK_SEM, cache_drop, cache_get, cache_key, cache_put, download,
+    COOKIE_ENV, COOKIES, DEFAULT_QUALITY, QUALITIES, SHRINK_SEM, cache_drop, cache_get, cache_key, cache_put, download,
     find_links, link_get, link_id, make_caption, make_thumb, shrink, video_meta,
 )
 from users import (
@@ -63,7 +63,11 @@ def help_text(uid: int, bot_username: str = "") -> str:
         lines.append("🐦 Manda o link de um post do X/Twitter → te devolvo o vídeo")
     if can(uid, "yt"):
         lines.append("▶️ Manda o link de um YouTube Shorts → te devolvo o vídeo")
-    if can(uid, "x") or can(uid, "yt"):
+    if can(uid, "tt"):
+        lines.append("🕺 Manda o link de um TikTok → te devolvo o vídeo (sem marca d'água quando dá)")
+    if can(uid, "ig"):
+        lines.append("📸 Manda o link de um Reels/post do Instagram → te devolvo o vídeo")
+    if any(can(uid, k) for k in ("x", "yt", "tt", "ig")):
         lines += [
             f"💬 Em qualquer conversa: digita @{bot_username or 'bot'} + o link → manda o vídeo ali mesmo",
             "📤 Embaixo de cada vídeo: “Mandar em outro chat”, “Só o áudio” (MP3) e “Pro feed”",
@@ -134,7 +138,7 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = update.message.text or update.message.caption or ""
     links = find_links(text)
     if not links:
-        await update.message.reply_text("Não achei link do X/Twitter nem de YouTube Shorts aí.")
+        await update.message.reply_text("Não achei link do X, YouTube Shorts, TikTok nem Instagram aí.")
         return
 
     user_id = update.effective_user.id
@@ -225,7 +229,7 @@ async def _job_video(bot, p: dict, resumed: bool) -> None:
     except yt_dlp.utils.DownloadError as e:
         log.warning("falha no download %s: %s", url, e)
         stats.record_error(user_id)
-        env = "X_COOKIES" if source == "x" else "YT_COOKIES"
+        env = COOKIE_ENV.get(source, "X_COOKIES")
         hint = "" if COOKIES[source] else f"\nSe precisa de login, configura o {env}."
         await edit(f"❌ Não rolou baixar.{hint}")
     except Exception:
@@ -507,7 +511,7 @@ async def on_inline(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     links = find_links(iq.query or "")
     if not links:
         await iq.answer([], cache_time=0, is_personal=True,
-                        button=_switch_pm("Cola um link do X ou de um Shorts", "start"))
+                        button=_switch_pm("Cola um link do X, Shorts, TikTok ou Instagram", "start"))
         return
     source, url = links[0]
     if not can(uid, source):
