@@ -27,6 +27,7 @@ jobs:
   deploy:
     needs: test
     runs-on: ubuntu-latest
+    environment: superchoque  # o FLY_API_TOKEN tá salvo nesse environment
     steps:
       - uses: actions/checkout@v4
       - uses: superfly/flyctl-actions/setup-flyctl@master
