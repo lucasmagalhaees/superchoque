@@ -6,6 +6,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 import feedui
+import groups
 import jobq
 import monitor
 import podcast
@@ -77,6 +78,7 @@ def _home() -> tuple[str, InlineKeyboardMarkup]:
          _btn("🎧 Feeds", "fl")],
         [_btn("📊 Métricas", "stats"), _btn("💰 Custos", "costs")],
         [_btn("🖥️ Sistema", "sys"), _btn("📢 Canal", "ch")],
+        [_btn(f"👥 Grupos ({len(groups.approved_groups())})", "gp")],
         [_btn("📏 Cota padrão", "qu:def"), _btn("💾 Backup agora", "bk")],
     ]
     return text, _kb(rows)
@@ -223,6 +225,7 @@ PAGES = {
     "dash": lambda: _dash(),
     "fl": lambda: _feeds_list(),
     "ch": lambda: _channel_page(),
+    "gp": lambda: groups.groups_page(),
     "stats": lambda: _report(lambda: stats.report(_names()), refresh="stats"),
     "costs": lambda: _report(lambda: stats.costs_report(_names()), refresh="costs"),
     "sys": lambda: _report(monitor.status_text, refresh="sys"),
@@ -293,6 +296,8 @@ async def cmd_restore(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Quando me adicionam como admin de um canal, pergunto pro admin se é pra usar ele."""
+    if await groups.on_group_membership(update, context):
+        return
     cm = update.my_chat_member
     if cm.chat.type != "channel":
         return
@@ -382,6 +387,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             _set_channel(None)
             await q.answer("Canal desconectado.")
         await _show(q, _channel_page(), edit=True)
+        return
+
+    # grupos: liberar / sair
+    if data.startswith(("ga:", "gx:")):
+        await groups.admin_group_button(q, context, data)
         return
 
     # cotas
