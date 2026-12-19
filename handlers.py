@@ -13,6 +13,7 @@ from telegram.constants import ChatAction
 from telegram.ext import ContextTypes
 
 import feedui
+import groups
 import jobq
 import stats
 import tools
@@ -23,7 +24,8 @@ from downloader import (
     find_links, link_get, link_id, make_caption, make_thumb, shrink, video_meta,
 )
 from users import (
-    PERM_KINDS, SETTINGS, can, get_pref, is_allowed, quota_block, quota_text, remember_name, set_pref,
+    PERM_KINDS, PREFS, SETTINGS, _names, _save, can, get_pref, is_allowed, quota_block, quota_text,
+    remember_name, set_pref,
 )
 
 log = logging.getLogger("x-video-bot.handlers")
@@ -75,6 +77,7 @@ def help_text(uid: int, bot_username: str = "") -> str:
             "✂️ Responde um vídeo com 0:10-0:25 → corto esse trecho",
             "/buscar macaco — acha nos vídeos já baixados",
             "/salvos — seus vídeos 🔖 salvos",
+            "⭐ /favorito dentro de um grupo → botão “Mandar pra <grupo>” (ou automático no /ajustes)",
             "/ajustes — qualidade (480p, 720p, melhor) e legenda (texto do post, só link ou só o vídeo)",
         ]
     lines.append("/cota — quanto você já usou")
@@ -130,7 +133,26 @@ def caption_for(uid: int, post: dict | None, fallback: str | None = None) -> str
     return make_caption(post) if post else fallback
 
 
+async def handle_group(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Grupo liberado: todo link vira vídeo respondendo a mensagem."""
+    chat = update.effective_chat
+    if not groups.group_approved(chat.id) or not update.message:
+        return
+    links = find_links(update.message.text or update.message.caption or "")[:2]
+    if not links or not groups.group_cooldown_ok(chat.id):
+        return
+    user = update.effective_user
+    for source, url in links:
+        await jobq.run("video", context.bot, {
+            "chat_id": chat.id, "user_id": user.id if user else chat.id, "url": url, "source": source,
+            "quality": DEFAULT_QUALITY, "reply_to": update.message.message_id, "status_id": None,
+            "group": True})
+
+
 async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_chat.type in ("group", "supergroup"):
+        await handle_group(update, context)
+        return
     if update.effective_chat.type != "private":
         return
     if not is_allowed(update.effective_user.id):
@@ -194,6 +216,9 @@ def _video_kb(user_id: int, url: str, source: str, quality: str = DEFAULT_QUALIT
         row.append(_btn("🎧 Pro feed", f"vf:{lid}"))
     tools_row = [_btn("🎞️ GIF", f"gf:{lid}"), _btn("🖼️ Sticker", f"st:{lid}"), _btn("🔖 Salvar", f"sv:{lid}")]
     rows = [[share], row, tools_row]
+    fav = groups.favorite(user_id)
+    if fav:
+        rows.insert(0, [_btn(f"⭐ Mandar pra {fav['title'][:30]}", f"fg:{lid}")])
     if user_id == ADMIN_ID and SETTINGS.get("channel_id") and not SETTINGS.get("channel_auto"):
         rows.append([_btn("📢 Postar no canal", "cp")])
     return _kb(rows)
@@ -216,9 +241,16 @@ async def _job_video(bot, p: dict, resumed: bool) -> None:
     if resumed:
         await edit("♻️ O bot reiniciou no meio; retomando esse vídeo…")
     try:
-        sent = await deliver(bot, p["chat_id"], url, source, user_id, p.get("quality", DEFAULT_QUALITY),
-                             edit=edit, reply_to=p.get("reply_to"),
-                             kb=_video_kb(user_id, url, source, p.get("quality", DEFAULT_QUALITY)))
+        quality = p.get("quality", DEFAULT_QUALITY)
+        if p.get("group"):  # no grupo: só o 📤 (o resto é ferramenta pessoal)
+            from telegram import InlineKeyboardButton, SwitchInlineQueryChosenChat
+            kb = _kb([[InlineKeyboardButton("📤 Mandar em outro chat", switch_inline_query_chosen_chat=
+                       SwitchInlineQueryChosenChat(query=f"{url} #{quality}", allow_user_chats=True,
+                                                   allow_group_chats=True, allow_channel_chats=True))]])
+        else:
+            kb = _video_kb(user_id, url, source, quality)
+        sent = await deliver(bot, p["chat_id"], url, source, user_id, quality,
+                             edit=edit, reply_to=p.get("reply_to"), kb=kb)
         if not sent:
             await edit("Esse post não tem vídeo (ou não consegui achar).")
             return
@@ -227,6 +259,13 @@ async def _job_video(bot, p: dict, resumed: bool) -> None:
                 await bot.delete_message(p["chat_id"], p["status_id"])
             except Exception:
                 pass
+        if not p.get("group") and get_pref(user_id, "fav_auto") and groups.favorite(user_id):
+            for m in sent:  # ⭐ automático: já manda pro grupo favorito
+                try:
+                    await groups.send_to_favorite(bot, user_id, _names().get(user_id, "alguém"),
+                                                  m.chat_id, m.message_id, m.caption)
+                except Exception:
+                    log.exception("falha no envio automático pro favorito")
         if user_id == ADMIN_ID and SETTINGS.get("channel_id") and SETTINGS.get("channel_auto"):
             for m in sent:
                 try:
@@ -409,11 +448,17 @@ async def on_media_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     kind, *rest = q.data.split(":")
 
-    if kind in ("uq", "uc"):  # /ajustes
+    if kind in ("uq", "uc", "uf"):  # /ajustes
         if kind == "uq":
             set_pref(uid, "quality", rest[0])
-        elif rest[0] in CAPTION_MODES:
+        elif kind == "uc" and rest[0] in CAPTION_MODES:
             set_pref(uid, "caption", rest[0])
+        elif kind == "uf" and rest[0] == "auto":
+            set_pref(uid, "fav_auto", not get_pref(uid, "fav_auto"))
+        elif kind == "uf" and rest[0] == "off":
+            PREFS.get(str(uid), {}).pop("fav_chat", None)
+            PREFS.get(str(uid), {}).pop("fav_auto", None)
+            _save()
         await q.answer("Salvo!")
         text, kb = settings_page(uid)
         try:
@@ -440,6 +485,17 @@ async def on_media_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await q.edit_message_text(text, reply_markup=kb)
         except Exception:
             pass
+        return
+    if kind == "fg":  # ⭐ mandar pro grupo favorito
+        try:
+            title = await groups.send_to_favorite(context.bot, uid, _names().get(uid, "alguém"),
+                                                  q.message.chat_id, q.message.message_id, q.message.caption)
+            await q.answer(f"⭐ Mandado pra {title}!")
+        except LookupError:
+            await q.answer("Você não tem grupo favorito. Manda /favorito dentro do grupo.", show_alert=True)
+        except Exception:
+            log.exception("falha ao mandar pro favorito")
+            await q.answer("❌ Não consegui mandar. O bot ainda tá no grupo?", show_alert=True)
         return
     if kind in ("gf", "st"):  # GIF / sticker do vídeo da própria mensagem
         await tools.convert_button(q, context, uid, "gif" if kind == "gf" else "sticker")
@@ -505,8 +561,16 @@ def settings_page(uid: int):
     rows += [[_btn(("● " if cur_q == k else "") + label, f"uq:{k}")] for k, label in q_opts]
     rows += [[_btn("📝 Legenda (vale também pro 📤 e pro @ do bot)", "noop_user")]]
     rows += [[_btn(("● " if cur_c == k else "") + label, f"uc:{k}")] for k, label in CAPTION_MODES.items()]
+    fav = groups.favorite(uid)
+    if fav:
+        auto = bool(get_pref(uid, "fav_auto"))
+        rows += [[_btn(f"⭐ Favorito: {fav['title'][:30]}", "noop_user")],
+                 [_btn(f"🤖 Mandar tudo automático: {'✅' if auto else '❌'}", "uf:auto"),
+                  _btn("❌ Tirar", "uf:off")]]
+    fav_line = (f"⭐ Grupo favorito: {fav['title']}" if fav else
+                "⭐ Grupo favorito: nenhum (manda /favorito dentro do grupo)")
     text = (f"⚙️ Ajustes\n\n🎬 Qualidade: {dict(q_opts).get(cur_q, cur_q)}\n"
-            f"📝 Legenda: {CAPTION_MODES.get(cur_c, cur_c)}\n\n"
+            f"📝 Legenda: {CAPTION_MODES.get(cur_c, cur_c)}\n{fav_line}\n\n"
             "Mais qualidade = arquivo maior (demora mais e gasta mais dados).")
     return text, _kb(rows)
 

@@ -13,6 +13,7 @@ import backup
 import jobq
 import jobs
 import monitor
+import groups
 import podcast
 import tools
 import web  # noqa: F401  (registra as rotas do painel web no servidor do feed)
@@ -61,6 +62,7 @@ async def post_init(app) -> None:
         BotCommand("ajustes", "Qualidade e legenda dos vídeos"),
         BotCommand("buscar", "Buscar nos vídeos já baixados"),
         BotCommand("salvos", "Seus vídeos salvos"),
+        BotCommand("favorito", "Grupo favorito (manda dentro do grupo)"),
         BotCommand("cota", "Quanto você já usou"),
         BotCommand("ajuda", "Comandos e dicas"),
     ]
@@ -78,6 +80,9 @@ async def post_init(app) -> None:
     try:
         await app.bot.set_my_commands(user_cmds, scope=BotCommandScopeAllPrivateChats())
         await app.bot.set_my_commands(admin_cmds, scope=BotCommandScopeChat(ADMIN_ID))
+        from telegram import BotCommandScopeAllGroupChats
+        await app.bot.set_my_commands([BotCommand("favorito", "⭐ Usar esse grupo como favorito")],
+                                      scope=BotCommandScopeAllGroupChats())
     except Exception:
         log.exception("não consegui registrar o menu de comandos")
 
@@ -113,9 +118,10 @@ def main() -> None:
     app.add_handler(CommandHandler("cota", only_allowed(cmd_quota)))
     app.add_handler(CommandHandler("buscar", only_allowed(tools.cmd_search)))
     app.add_handler(CommandHandler("salvos", only_allowed(tools.cmd_saved)))
+    app.add_handler(CommandHandler("favorito", groups.cmd_favorite))  # funciona no grupo e no privado
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     # botões dos usuários (qualidade, só o áudio, pro feed) antes do roteador geral
-    app.add_handler(CallbackQueryHandler(on_media_button, pattern=r"^(q|va|vf|uq|uc|gf|st|sv|rs|sr|sp):"))
+    app.add_handler(CallbackQueryHandler(on_media_button, pattern=r"^(q|va|vf|uq|uc|uf|fg|gf|st|sv|rs|sr|sp):"))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(CommandHandler("feed", only_allowed(need_perm("audio", feedui.cmd_feed))))
     app.add_handler(CommandHandler("feedlimpar", only_allowed(need_perm("audio", podcast.cmd_feed_clear))))
