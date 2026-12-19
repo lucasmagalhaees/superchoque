@@ -14,6 +14,7 @@ import jobq
 import jobs
 import monitor
 import podcast
+import tools
 import web  # noqa: F401  (registra as rotas do painel web no servidor do feed)
 from admin import admin_cmd, alert_spam, cmd_backup, cmd_channel, cmd_restore, on_button, on_my_chat_member
 from config import ADMIN_ID, DATA_DIR, LOCAL_API, LOCAL_API_URL, TOKEN
@@ -58,6 +59,8 @@ async def post_init(app) -> None:
         BotCommand("feednovo", "Gerar link novo do feed"),
         BotCommand("feedlimpar", "Apagar todos os episódios do feed"),
         BotCommand("ajustes", "Qualidade e legenda dos vídeos"),
+        BotCommand("buscar", "Buscar nos vídeos já baixados"),
+        BotCommand("salvos", "Seus vídeos salvos"),
         BotCommand("cota", "Quanto você já usou"),
         BotCommand("ajuda", "Comandos e dicas"),
     ]
@@ -108,9 +111,11 @@ def main() -> None:
     app.add_handler(CommandHandler("web", cmd_web))
     app.add_handler(CommandHandler(["ajustes", "qualidade"], only_allowed(cmd_quality)))
     app.add_handler(CommandHandler("cota", only_allowed(cmd_quota)))
+    app.add_handler(CommandHandler("buscar", only_allowed(tools.cmd_search)))
+    app.add_handler(CommandHandler("salvos", only_allowed(tools.cmd_saved)))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     # botões dos usuários (qualidade, só o áudio, pro feed) antes do roteador geral
-    app.add_handler(CallbackQueryHandler(on_media_button, pattern=r"^(q|va|vf|uq|uc):"))
+    app.add_handler(CallbackQueryHandler(on_media_button, pattern=r"^(q|va|vf|uq|uc|gf|st|sv|rs|sr|sp):"))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(CommandHandler("feed", only_allowed(need_perm("audio", feedui.cmd_feed))))
     app.add_handler(CommandHandler("feedlimpar", only_allowed(need_perm("audio", podcast.cmd_feed_clear))))

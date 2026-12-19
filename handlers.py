@@ -15,6 +15,7 @@ from telegram.ext import ContextTypes
 import feedui
 import jobq
 import stats
+import tools
 from admin import _btn, _kb, alert_spam, post_to_channel, request_access
 from config import ADMIN_ID, COOLDOWN, MAX_BYTES
 from downloader import (
@@ -70,7 +71,10 @@ def help_text(uid: int, bot_username: str = "") -> str:
     if any(can(uid, k) for k in ("x", "yt", "tt", "ig")):
         lines += [
             f"💬 Em qualquer conversa: digita @{bot_username or 'bot'} + o link → manda o vídeo ali mesmo",
-            "📤 Embaixo de cada vídeo: “Mandar em outro chat”, “Só o áudio” (MP3) e “Pro feed”",
+            "📤 Embaixo de cada vídeo: “Mandar em outro chat”, “Só o áudio” (MP3), “Pro feed”, GIF, sticker e 🔖 salvar",
+            "✂️ Responde um vídeo com 0:10-0:25 → corto esse trecho",
+            "/buscar macaco — acha nos vídeos já baixados",
+            "/salvos — seus vídeos 🔖 salvos",
             "/ajustes — qualidade (480p, 720p, melhor) e legenda (texto do post, só link ou só o vídeo)",
         ]
     lines.append("/cota — quanto você já usou")
@@ -135,6 +139,8 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     remember_name(update.effective_user)
     if await feedui.on_rename_text(update, context):
         return
+    if await tools.maybe_cut(update, context):  # resposta a um vídeo com "0:10-0:25"
+        return
     text = update.message.text or update.message.caption or ""
     links = find_links(text)
     if not links:
@@ -186,7 +192,8 @@ def _video_kb(user_id: int, url: str, source: str, quality: str = DEFAULT_QUALIT
     row = [_btn("🎵 Só o áudio", f"va:{lid}")]
     if can(user_id, "audio"):
         row.append(_btn("🎧 Pro feed", f"vf:{lid}"))
-    rows = [[share], row]
+    tools_row = [_btn("🎞️ GIF", f"gf:{lid}"), _btn("🖼️ Sticker", f"st:{lid}"), _btn("🔖 Salvar", f"sv:{lid}")]
+    rows = [[share], row, tools_row]
     if user_id == ADMIN_ID and SETTINGS.get("channel_id") and not SETTINGS.get("channel_auto"):
         rows.append([_btn("📢 Postar no canal", "cp")])
     return _kb(rows)
@@ -415,9 +422,37 @@ async def on_media_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             pass
         return
 
+    if kind == "sp":  # página dos salvos
+        await q.answer()
+        text, kb = tools.saved_page(uid, int(rest[0]))
+        try:
+            await q.edit_message_text(text, reply_markup=kb)
+        except Exception:
+            pass
+        return
+    if kind == "sr":  # tirar dos salvos
+        items = [i for i in tools.saved_list(uid) if i["lid"] != rest[0]]
+        tools.PREFS.setdefault(str(uid), {})["saved"] = items
+        tools._save()
+        await q.answer("Tirado dos salvos")
+        text, kb = tools.saved_page(uid, int(rest[1]) if len(rest) > 1 else 0)
+        try:
+            await q.edit_message_text(text, reply_markup=kb)
+        except Exception:
+            pass
+        return
+    if kind in ("gf", "st"):  # GIF / sticker do vídeo da própria mensagem
+        await tools.convert_button(q, context, uid, "gif" if kind == "gf" else "sticker")
+        return
+
     link = link_get(rest[0])
     if not link:
         await q.answer("Esse botão expirou. Manda o link de novo.", show_alert=True)
+        return
+    if kind == "sv":  # 🔖 salvar / tirar
+        title = (q.message.caption or "").split("\n")[0] or tools._title_for(rest[0])
+        on = tools.toggle_saved(uid, rest[0], title)
+        await q.answer("🔖 Salvo! Vê em /salvos" if on else "Tirado dos salvos")
         return
     url, source = link["url"], link["source"]
     perm = "audio" if kind == "vf" else source
@@ -432,6 +467,13 @@ async def on_media_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     chat_id = q.message.chat_id
     reply_to = q.message.message_id
 
+    if kind == "rs":  # reenviar (busca / salvos)
+        status = await context.bot.send_message(chat_id, "⏬ Mandando…")
+        await jobq.run("video", context.bot, {
+            "chat_id": chat_id, "user_id": uid, "url": url, "source": source,
+            "quality": _quality_for(uid) if _quality_for(uid) != "ask" else DEFAULT_QUALITY,
+            "reply_to": None, "status_id": status.message_id})
+        return
     if kind == "q":  # escolheu a qualidade
         try:
             await q.edit_message_text(f"⏬ Baixando em {QUALITIES.get(rest[1], rest[1])}…")
