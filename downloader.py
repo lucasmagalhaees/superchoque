@@ -1,0 +1,269 @@
+"""Download de vídeo (X/Twitter e YouTube Shorts) com yt-dlp + compressão com ffmpeg."""
+import asyncio
+import json
+import logging
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+import yt_dlp
+
+from config import MAX_BYTES
+
+log = logging.getLogger("x-video-bot.downloader")
+
+SHRINK_SEM = asyncio.Semaphore(1)  # só 1 compressão por vez (CPU/RAM da VM são pequenas)
+
+
+X_RE = re.compile(
+    r"https?://(?:www\.|mobile\.)?(?:twitter\.com|x\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com)"
+    r"/\w+/status/\d+[^\s]*",
+    re.IGNORECASE,
+)
+
+
+# Só Shorts: youtube.com/shorts/<id> (vídeo normal do YouTube é ignorado de propósito)
+SHORTS_RE = re.compile(
+    r"https?://(?:www\.|m\.)?youtube\.com/shorts/([\w-]{11})[^\s]*",
+    re.IGNORECASE,
+)
+
+
+
+
+def _cookies_file(env: str, name: str) -> Path | None:
+    """Conteúdo de um cookies.txt (formato Netscape) vindo de uma env var, opcional."""
+    data = os.environ.get(env)
+    if not data:
+        return None
+    path = Path(tempfile.gettempdir()) / name
+    path.write_text(data.replace("\\n", "\n"))
+    return path
+
+
+COOKIES = {"x": _cookies_file("X_COOKIES", "x_cookies.txt"), "yt": _cookies_file("YT_COOKIES", "yt_cookies.txt")}
+
+
+def find_links(text: str) -> list[tuple[str, str]]:
+    """Devolve [(fonte, url_normalizada)] na ordem em que aparecem."""
+    found = []
+    for m in X_RE.finditer(text):
+        url = re.sub(r"(fxtwitter|vxtwitter|fixupx)\.com", "x.com", m.group(0), flags=re.I)
+        found.append((m.start(), "x", url.split("?")[0]))
+    for m in SHORTS_RE.finditer(text):
+        found.append((m.start(), "yt", f"https://www.youtube.com/shorts/{m.group(1)}"))
+    return [(src, url) for _, src, url in sorted(found)]
+
+
+QUALITIES = {"480": "📱 480p", "720": "💻 720p", "1080": "🔥 Melhor (até 1080p)"}
+DEFAULT_QUALITY = "1080"
+
+
+def _video_format(source: str, quality: str) -> str:
+    h = int(quality) if quality in QUALITIES else 1080
+    if source == "yt":  # prefere H.264 (toca em qualquer celular)
+        return (f"bv*[height<={h}][vcodec^=avc1]+ba[ext=m4a]/bv*[height<={h}]+ba/b[height<={h}]/b")
+    return (f"bv*[height<={h}][ext=mp4]+ba[ext=m4a]/b[height<={h}][ext=mp4]/"
+            f"bv*[height<={h}]+ba/b[height<={h}]/b")
+
+
+def download(url: str, workdir: Path, source: str, quality: str = DEFAULT_QUALITY,
+             audio_only: bool = False) -> tuple[list[Path], dict]:
+    """Baixa o vídeo (ou só o áudio, em MP3). Devolve (arquivos, info do post)."""
+    opts = {
+        "outtmpl": str(workdir / "%(id)s_%(autonumber)s.%(ext)s"),
+        "format": _video_format(source, quality),
+        "merge_output_format": "mp4",
+        # índice no começo do arquivo: o Telegram lê as dimensões e começa a tocar antes
+        "postprocessor_args": {"merger": ["-movflags", "+faststart"]},
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": source == "yt",  # tweet com vários vídeos vira "playlist"
+    }
+    if source == "yt":
+        opts["js_runtimes"] = {"node": {}}  # imagem é Alpine: usa o Node como runtime JS
+    if audio_only:
+        opts["format"] = "bestaudio/best"
+        opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
+                                   "preferredquality": "192"}]
+        opts.pop("merge_output_format")
+        opts.pop("postprocessor_args")
+    if COOKIES[source]:
+        opts["cookiefile"] = str(COOKIES[source])
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True) or {}
+    exts = {".mp3"} if audio_only else {".mp4", ".mov", ".webm", ".mkv"}
+    files = sorted(p for p in workdir.iterdir() if p.suffix.lower() in exts)
+    return files, _post_info(info, source, url)
+
+
+def _post_info(info: dict, source: str, url: str) -> dict:
+    """Texto, autor e título do post, pra legenda e pro áudio."""
+    entry = info
+    if info.get("_type") == "playlist" and info.get("entries"):
+        entry = next((e for e in info["entries"] if e), info)
+    author = entry.get("uploader_id") or info.get("uploader_id") or ""
+    if source == "x":
+        text = (entry.get("description") or info.get("description") or "").strip()
+        # o yt-dlp põe o link curto do próprio vídeo no fim do texto: tira
+        text = re.sub(r"\s*https://t\.co/\w+\s*$", "", text)
+        handle = f"@{author}" if author else ""
+        title = text.split("\n")[0][:80] or f"Vídeo de {handle or 'X'}"
+    else:
+        text = (entry.get("title") or "").strip()
+        handle = entry.get("channel") or entry.get("uploader") or ""
+        title = text or "YouTube Shorts"
+    return {"text": text, "author": handle, "title": title, "url": url}
+
+
+def make_caption(post: dict) -> str:
+    """Legenda do Telegram (máx. 1024): texto do post + autor + link."""
+    tail = "\n\n— " + " · ".join(x for x in (post.get("author"), post.get("url")) if x)
+    room = 1024 - len(tail)
+    text = post.get("text") or ""
+    if len(text) > room:
+        text = text[: room - 1].rstrip() + "…"
+    return (text + tail).strip()
+
+
+def video_meta(path: Path) -> dict:
+    """Largura, altura e duração do vídeo (considerando rotação), pro Telegram não distorcer o player."""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height:stream_side_data=rotation:format=duration",
+         "-of", "json", str(path)],
+        capture_output=True, text=True,
+    )
+    try:
+        info = json.loads(out.stdout)
+        st = info["streams"][0]
+        w, h = int(st["width"]), int(st["height"])
+        rot = next((abs(int(sd.get("rotation", 0))) for sd in st.get("side_data_list", [])), 0)
+        if rot in (90, 270):
+            w, h = h, w
+        dur = int(float(info.get("format", {}).get("duration", 0)))
+        return {"width": w, "height": h, "duration": dur}
+    except (ValueError, KeyError, IndexError):
+        return {}
+
+
+def make_thumb(path: Path) -> Path | None:
+    """Miniatura (até 320px) pro preview do Telegram."""
+    thumb = path.with_suffix(".thumb.jpg")
+    r = subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-ss", "1", "-i", str(path), "-frames:v", "1",
+         "-vf", "scale='if(gt(iw,ih),320,-2)':'if(gt(iw,ih),-2,320)'", "-q:v", "4", str(thumb)],
+        capture_output=True,
+    )
+    return thumb if r.returncode == 0 and thumb.exists() and thumb.stat().st_size < 200_000 else None
+
+
+def duration(path: Path) -> float:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True, check=True,
+    )
+    return float(out.stdout.strip() or 0)
+
+
+def shrink(path: Path) -> Path:
+    """Recomprime pra caber em ~48 MB (2 passes de bitrate alvo)."""
+    dur = duration(path)
+    if dur <= 0:
+        return path
+    target_kbit = (MAX_BYTES * 8 / 1000) * 0.95 / dur
+    audio_kbit = 96
+    video_kbit = max(int(target_kbit - audio_kbit), 150)
+    out = path.with_name(path.stem + "_small.mp4")
+    base = ["ffmpeg", "-y", "-i", str(path), "-c:v", "libx264", "-preset", "veryfast",
+            "-b:v", f"{video_kbit}k", "-vf", "scale='min(1280,iw)':-2"]
+    passlog = str(path.with_name("ffpass"))
+    subprocess.run(base + ["-pass", "1", "-passlogfile", passlog, "-an", "-f", "mp4", os.devnull],
+                   check=True, capture_output=True)
+    subprocess.run(base + ["-pass", "2", "-passlogfile", passlog, "-c:a", "aac", "-b:a", f"{audio_kbit}k",
+                           "-movflags", "+faststart", str(out)], check=True, capture_output=True)
+    return out
+
+
+# ---------------------------------------------------------------- cache de vídeo
+# "<url>|<qualidade>" ou "<url>|audio" -> {"ids": [file_id, ...], "caption": ..., "post": {...}}
+# O que já foi pro Telegram é reenviado pelo file_id, sem baixar de novo (instantâneo e sem tráfego).
+# Também é o que faz o modo inline funcionar.
+
+from config import DATA_DIR  # noqa: E402
+
+CACHE_FILE = DATA_DIR / "video_cache_v3.json"  # v3: com legenda e qualidade na chave
+CACHE_MAX = 2000
+_cache: dict[str, dict] = {}
+
+
+def _cache_load() -> None:
+    global _cache
+    try:
+        _cache = json.loads(CACHE_FILE.read_text())
+    except (FileNotFoundError, ValueError):
+        _cache = {}
+
+
+def cache_key(url: str, quality: str) -> str:
+    return f"{url}|{quality}"
+
+
+def cache_get(url: str) -> dict | None:
+    if not _cache:
+        _cache_load()
+    return _cache.get(url)
+
+
+def cache_put(url: str, entry: dict) -> None:
+    if not entry or not entry.get("ids"):
+        return
+    if not _cache:
+        _cache_load()
+    _cache.pop(url, None)
+    _cache[url] = entry
+    while len(_cache) > CACHE_MAX:  # mais antigo sai (dict mantém ordem de inserção)
+        _cache.pop(next(iter(_cache)))
+    CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CACHE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(_cache))
+    tmp.replace(CACHE_FILE)
+
+
+def cache_drop(url: str) -> None:
+    if _cache.pop(url, None) is not None:
+        CACHE_FILE.write_text(json.dumps(_cache))
+
+
+# ---------------------------------------------------------------- id curto pros botões
+# callback_data do Telegram tem limite de 64 bytes: o botão leva um id curto do link.
+LINKS_FILE = DATA_DIR / "links.json"
+_links: dict[str, dict] = {}
+
+
+def link_id(url: str, source: str) -> str:
+    import hashlib
+    lid = hashlib.sha1(url.encode()).hexdigest()[:12]
+    if not _links:
+        try:
+            _links.update(json.loads(LINKS_FILE.read_text()))
+        except (FileNotFoundError, ValueError):
+            pass
+    if lid not in _links:
+        _links[lid] = {"url": url, "source": source}
+        while len(_links) > 5000:
+            _links.pop(next(iter(_links)))
+        LINKS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        LINKS_FILE.write_text(json.dumps(_links))
+    return lid
+
+
+def link_get(lid: str) -> dict | None:
+    if not _links:
+        try:
+            _links.update(json.loads(LINKS_FILE.read_text()))
+        except (FileNotFoundError, ValueError):
+            pass
+    return _links.get(lid)
