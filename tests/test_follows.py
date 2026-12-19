@@ -1,5 +1,4 @@
 import asyncio
-import types
 
 import follows
 import users
