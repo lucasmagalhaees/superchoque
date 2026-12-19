@@ -233,3 +233,26 @@ def test_botao_mandar_em_outro_chat_e_inline_com_qualidade(monkeypatch):
             answers.append(res)
     asyncio.run(handlers.on_inline(types.SimpleNamespace(inline_query=IQ()), types.SimpleNamespace(bot=None)))
     assert answers[0][0].video_file_id == "VID720" and answers[0][0].caption == "cap"
+
+
+def test_legenda_configuravel(monkeypatch, tmp_path):
+    import handlers
+    import users
+    vid = tmp_path / "in.mp4"
+    vid.write_bytes(b"\x00" * 10)
+    monkeypatch.setattr(handlers, "download", _fake_download(vid))
+    monkeypatch.setattr(handlers, "video_meta", lambda f: {})
+    monkeypatch.setattr(handlers, "make_thumb", lambda f: None)
+    url = "https://x.com/a/status/4242"
+    bot = FakeBot()
+    users.set_pref(1, "caption", "none")
+    asyncio.run(handlers.deliver(bot, 1, url, "x", 1, "720"))
+    assert bot.calls[-1][2]["caption"] is None
+    users.set_pref(1, "caption", "link")
+    asyncio.run(handlers.deliver(bot, 1, url, "x", 1, "720"))  # do cache
+    assert bot.calls[-1][2]["caption"] == url
+    users.set_pref(1, "caption", "full")
+    asyncio.run(handlers.deliver(bot, 1, url, "x", 1, "720"))
+    assert bot.calls[-1][2]["caption"].startswith("Texto do tweet")
+    text, kb = handlers.settings_page(1)
+    assert "Legenda" in text and any(r[0].callback_data == "uc:none" for r in kb.inline_keyboard)

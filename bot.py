@@ -57,7 +57,7 @@ async def post_init(app) -> None:
         BotCommand("feed", "Seu feed de podcast (link e episódios)"),
         BotCommand("feednovo", "Gerar link novo do feed"),
         BotCommand("feedlimpar", "Apagar todos os episódios do feed"),
-        BotCommand("qualidade", "Qualidade dos vídeos"),
+        BotCommand("ajustes", "Qualidade e legenda dos vídeos"),
         BotCommand("cota", "Quanto você já usou"),
         BotCommand("ajuda", "Comandos e dicas"),
     ]
@@ -106,11 +106,11 @@ def main() -> None:
     app.add_handler(CommandHandler("backup", cmd_backup))
     app.add_handler(CommandHandler("restaurar", cmd_restore))
     app.add_handler(CommandHandler("web", cmd_web))
-    app.add_handler(CommandHandler("qualidade", only_allowed(cmd_quality)))
+    app.add_handler(CommandHandler(["ajustes", "qualidade"], only_allowed(cmd_quality)))
     app.add_handler(CommandHandler("cota", only_allowed(cmd_quota)))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     # botões dos usuários (qualidade, só o áudio, pro feed) antes do roteador geral
-    app.add_handler(CallbackQueryHandler(on_media_button, pattern=r"^(q|va|vf|uq):"))
+    app.add_handler(CallbackQueryHandler(on_media_button, pattern=r"^(q|va|vf|uq|uc):"))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(CommandHandler("feed", only_allowed(need_perm("audio", feedui.cmd_feed))))
     app.add_handler(CommandHandler("feedlimpar", only_allowed(need_perm("audio", podcast.cmd_feed_clear))))
