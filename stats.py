@@ -283,7 +283,7 @@ def costs_report(names: dict[int, str]) -> str:
 
 
 # ---------------------------------------------------------------- uso (pra cota)
-COUNTED = ("x", "yt", "tt", "ig", "audio", "mp3")
+COUNTED = ("x", "yt", "tt", "ig", "audio", "mp3", "cut", "gif", "sticker")
 
 
 def usage(uid: int) -> dict:
