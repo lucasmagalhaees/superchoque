@@ -77,6 +77,7 @@ def help_text(uid: int, bot_username: str = "") -> str:
             "✂️ Responde um vídeo com 0:10-0:25 → corto esse trecho",
             "/buscar macaco — acha nos vídeos já baixados",
             "/salvos — seus vídeos 🔖 salvos",
+            "📡 /seguir @canal — Shorts novos do canal chegam sozinhos (/seguindo lista)",
             "⭐ /favorito dentro de um grupo → botão “Mandar pra <grupo>” (ou automático no /ajustes)",
             "/ajustes — qualidade (480p, 720p, melhor) e legenda (texto do post, só link ou só o vídeo)",
         ]
@@ -485,6 +486,10 @@ async def on_media_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await q.edit_message_text(text, reply_markup=kb)
         except Exception:
             pass
+        return
+    if kind == "un":  # parar de seguir canal
+        import follows
+        await follows.unfollow_button(q, uid, rest[0])
         return
     if kind == "fg":  # ⭐ mandar pro grupo favorito
         try:
