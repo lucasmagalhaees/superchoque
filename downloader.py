@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import yt_dlp
@@ -57,6 +58,9 @@ def find_links(text: str) -> list[tuple[str, str]]:
     return [(src, url) for _, src, url in sorted(found)]
 
 
+# X: tenta primeiro a API do fxtwitter/vxtwitter (rápida), yt-dlp depois. "0" inverte a ordem.
+X_API_FIRST = os.environ.get("X_API_FIRST", "1") != "0"
+
 QUALITIES = {"480": "📱 480p", "720": "💻 720p", "1080": "🔥 Melhor (até 1080p)"}
 DEFAULT_QUALITY = "1080"
 
@@ -80,6 +84,8 @@ def download(url: str, workdir: Path, source: str, quality: str = DEFAULT_QUALIT
         "postprocessor_args": {"merger": ["-movflags", "+faststart"]},
         "quiet": True,
         "no_warnings": True,
+        # sem insistir: se o X bloquear, cai rápido pro plano B em vez de ficar tentando de novo
+        "retries": 1, "extractor_retries": 1, "fragment_retries": 1, "socket_timeout": 15,
         "noplaylist": source == "yt",  # tweet com vários vídeos vira "playlist"
     }
     if source == "yt":
@@ -93,6 +99,15 @@ def download(url: str, workdir: Path, source: str, quality: str = DEFAULT_QUALIT
     if COOKIES[source]:
         opts["cookiefile"] = str(COOKIES[source])
     exts = {".mp3"} if audio_only else {".mp4", ".mov", ".webm", ".mkv"}
+    t0 = time.monotonic()
+    if source == "x" and X_API_FIRST:
+        # X: a API do fxtwitter responde em ~1 s e já dá o MP4 direto; o yt-dlp vira o plano B
+        try:
+            files, post = _x_fallback(url, workdir, quality, audio_only)
+            log.info("X via API em %.1fs: %s", time.monotonic() - t0, url)
+            return files, post
+        except Exception as e:
+            log.warning("API do X falhou (%s); tentando o yt-dlp", e)
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True) or {}
@@ -101,6 +116,8 @@ def download(url: str, workdir: Path, source: str, quality: str = DEFAULT_QUALIT
             raise
         # o X vive bloqueando o acesso sem login (principalmente de IP de datacenter).
         # Plano B: APIs públicas do fxtwitter/vxtwitter, que devolvem o link direto do MP4.
+        if X_API_FIRST:
+            raise  # a API já foi tentada antes
         log.warning("yt-dlp falhou no X (%s); tentando o plano B", str(e)[:200])
         try:
             return _x_fallback(url, workdir, quality, audio_only)
@@ -108,6 +125,7 @@ def download(url: str, workdir: Path, source: str, quality: str = DEFAULT_QUALIT
             log.warning("plano B do X também falhou: %s", e2)
             raise e
     files = sorted(p for p in workdir.iterdir() if p.suffix.lower() in exts)
+    log.info("yt-dlp em %.1fs: %s", time.monotonic() - t0, url)
     return files, _post_info(info, source, url)
 
 
