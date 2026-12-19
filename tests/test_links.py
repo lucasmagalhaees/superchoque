@@ -93,3 +93,17 @@ def test_plano_b_cai_pro_vxtwitter(monkeypatch):
     monkeypatch.setattr(downloader, "_http_json", fake_json)
     vids, meta = downloader._x_videos_from_apis("1")
     assert vids[0]["url"] == "https://v/b.mp4" and meta["author"] == "b"
+
+
+def test_x_usa_api_antes_do_yt_dlp(monkeypatch, tmp_path):
+    import downloader
+
+    class NaoChama:
+        def __init__(self, *a, **k):
+            raise AssertionError("não devia chamar o yt-dlp")
+    monkeypatch.setattr(downloader.yt_dlp, "YoutubeDL", NaoChama)
+    monkeypatch.setattr(downloader, "_http_json", lambda u: {"tweet": {
+        "text": "t", "author": {"screen_name": "a"}, "media": {"videos": [{"url": "https://v/x.mp4"}]}}})
+    monkeypatch.setattr(downloader, "_http_download", lambda u, dest: dest.write_bytes(b"1"))
+    files, post = downloader.download("https://x.com/a/status/1", tmp_path, "x")
+    assert files and post["author"] == "@a"
