@@ -212,3 +212,24 @@ def test_painel_web_login_e_acoes():
             r = await c.get("/admin", headers=forged)
             assert r.status == 401
     asyncio.run(run())
+
+
+def test_botao_mandar_em_outro_chat_e_inline_com_qualidade(monkeypatch):
+    import handlers
+    import downloader
+    kb = handlers._video_kb(1, "https://x.com/a/status/55", "x", "720")
+    share = kb.inline_keyboard[0][0]
+    assert share.switch_inline_query_chosen_chat.query == "https://x.com/a/status/55 #720"
+    assert share.switch_inline_query_chosen_chat.allow_group_chats
+
+    downloader.cache_put("https://x.com/a/status/55|720", {"ids": ["VID720"], "caption": "cap", "post": {}})
+    answers = []
+
+    class IQ:
+        query = "https://x.com/a/status/55 #720"
+        from_user = types.SimpleNamespace(id=1)
+
+        async def answer(self, res, **k):
+            answers.append(res)
+    asyncio.run(handlers.on_inline(types.SimpleNamespace(inline_query=IQ()), types.SimpleNamespace(bot=None)))
+    assert answers[0][0].video_file_id == "VID720" and answers[0][0].caption == "cap"
