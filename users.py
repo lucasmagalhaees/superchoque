@@ -23,7 +23,7 @@ def _load() -> dict:
 
 
 # Permissões por usuário: o que cada um pode usar. Quem não tem entrada pode tudo.
-PERM_KINDS = {"x": "🐦 Tweets", "yt": "▶️ Shorts", "audio": "🎧 Podcasts"}
+PERM_KINDS = {"x": "🐦 Tweets", "yt": "▶️ Shorts", "tt": "🕺 TikTok", "ig": "📸 Instagram", "audio": "🎧 Podcasts"}
 
 
 def _load_key(key: str) -> dict:

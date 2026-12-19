@@ -107,3 +107,26 @@ def test_x_usa_api_antes_do_yt_dlp(monkeypatch, tmp_path):
     monkeypatch.setattr(downloader, "_http_download", lambda u, dest: dest.write_bytes(b"1"))
     files, post = downloader.download("https://x.com/a/status/1", tmp_path, "x")
     assert files and post["author"] == "@a"
+
+
+def test_tiktok_e_instagram():
+    from downloader import find_links
+    text = ("https://www.tiktok.com/@fulano/video/7312345678901234567?is_from_webapp=1 "
+            "https://vm.tiktok.com/ZMabc123/ "
+            "https://www.instagram.com/reel/C1a2b3c4d5/?igsh=xyz "
+            "https://instagram.com/fulano/reels/ABCdef_12/ "
+            "https://www.instagram.com/p/XyZ-123/")
+    assert find_links(text) == [
+        ("tt", "https://www.tiktok.com/@fulano/video/7312345678901234567"),
+        ("tt", "https://vm.tiktok.com/ZMabc123"),
+        ("ig", "https://www.instagram.com/reel/C1a2b3c4d5/"),
+        ("ig", "https://www.instagram.com/reel/ABCdef_12/"),
+        ("ig", "https://www.instagram.com/p/XyZ-123/"),
+    ]
+
+
+def test_info_tiktok():
+    import downloader
+    post = downloader._post_info({"description": "dancinha #fy", "uploader": "fulano"}, "tt", "u")
+    assert post["author"] == "@fulano" and post["text"] == "dancinha #fy"
+    assert "download" in downloader._video_format("tt", "1080")

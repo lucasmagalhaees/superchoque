@@ -132,7 +132,12 @@ def _sum_days(u: dict, days: int) -> dict:
 
 
 def _line(c: dict) -> str:
-    parts = [f"🐦{c.get('x', 0)}", f"▶️{c.get('yt', 0)}", f"🎧{c.get('audio', 0)}"]
+    parts = [f"🐦{c.get('x', 0)}", f"▶️{c.get('yt', 0)}"]
+    if c.get("tt"):
+        parts.append(f"🕺{c['tt']}")
+    if c.get("ig"):
+        parts.append(f"📸{c['ig']}")
+    parts.append(f"🎧{c.get('audio', 0)}")
     if c.get("mp3"):
         parts.append(f"🎵{c['mp3']}")
     parts.append(_mb(c.get("bytes", 0)))
@@ -174,7 +179,7 @@ def report(names: dict[int, str]) -> str:
 
     lines = [
         "📊 Métricas",
-        "🐦 X · ▶️ Shorts · 🎧 áudios · volume · ❌ erros · ⏳ rate limit · 🔒 feed barrado",
+        "🐦 X · ▶️ Shorts · 🕺 TikTok · 📸 Insta · 🎧 áudios · volume · ❌ erros · ⏳ rate limit · 🔒 feed barrado",
         "",
         f"Hoje (todos): {_line(total_today)}",
         "",
@@ -278,7 +283,7 @@ def costs_report(names: dict[int, str]) -> str:
 
 
 # ---------------------------------------------------------------- uso (pra cota)
-COUNTED = ("x", "yt", "audio", "mp3")
+COUNTED = ("x", "yt", "tt", "ig", "audio", "mp3")
 
 
 def usage(uid: int) -> dict:

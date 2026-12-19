@@ -34,6 +34,19 @@ SHORTS_RE = re.compile(
 
 
 
+# TikTok: link completo (tiktok.com/@user/video/<id>) ou curto (vm./vt.tiktok.com/<código>)
+TIKTOK_RE = re.compile(
+    r"https?://(?:(?:www\.|m\.)?tiktok\.com/@[\w.-]+/(?:video|photo)/\d+|(?:vm|vt)\.tiktok\.com/\w+|"
+    r"(?:www\.)?tiktok\.com/t/\w+)[^\s]*",
+    re.IGNORECASE,
+)
+# Instagram: Reels e posts com vídeo
+INSTA_RE = re.compile(
+    r"https?://(?:www\.)?instagram\.com/(?:[\w.]+/)?(reels?|p|tv)/([\w-]+)[^\s]*",
+    re.IGNORECASE,
+)
+
+
 def _cookies_file(env: str, name: str) -> Path | None:
     """Conteúdo de um cookies.txt (formato Netscape) vindo de uma env var, opcional."""
     data = os.environ.get(env)
@@ -44,7 +57,9 @@ def _cookies_file(env: str, name: str) -> Path | None:
     return path
 
 
-COOKIES = {"x": _cookies_file("X_COOKIES", "x_cookies.txt"), "yt": _cookies_file("YT_COOKIES", "yt_cookies.txt")}
+COOKIES = {"x": _cookies_file("X_COOKIES", "x_cookies.txt"), "yt": _cookies_file("YT_COOKIES", "yt_cookies.txt"),
+           "tt": _cookies_file("TT_COOKIES", "tt_cookies.txt"), "ig": _cookies_file("IG_COOKIES", "ig_cookies.txt")}
+COOKIE_ENV = {"x": "X_COOKIES", "yt": "YT_COOKIES", "tt": "TT_COOKIES", "ig": "IG_COOKIES"}
 
 
 def find_links(text: str) -> list[tuple[str, str]]:
@@ -55,6 +70,11 @@ def find_links(text: str) -> list[tuple[str, str]]:
         found.append((m.start(), "x", url.split("?")[0]))
     for m in SHORTS_RE.finditer(text):
         found.append((m.start(), "yt", f"https://www.youtube.com/shorts/{m.group(1)}"))
+    for m in TIKTOK_RE.finditer(text):
+        found.append((m.start(), "tt", m.group(0).split("?")[0].rstrip("/")))
+    for m in INSTA_RE.finditer(text):
+        kind = "reel" if m.group(1).lower().startswith("reel") else m.group(1).lower()
+        found.append((m.start(), "ig", f"https://www.instagram.com/{kind}/{m.group(2)}/"))
     return [(src, url) for _, src, url in sorted(found)]
 
 
@@ -67,6 +87,10 @@ DEFAULT_QUALITY = "1080"
 
 def _video_format(source: str, quality: str) -> str:
     h = int(quality) if quality in QUALITIES else 1080
+    if source == "tt":  # TikTok: evita a versão "download", que vem com marca d'água
+        return f"b[height<={h}][format_id!*=download]/b[height<={h}]/b"
+    if source == "ig":
+        return f"bv*[height<={h}]+ba/b[height<={h}]/b"
     if source == "yt":  # prefere H.264 (toca em qualquer celular)
         return (f"bv*[height<={h}][vcodec^=avc1]+ba[ext=m4a]/bv*[height<={h}]+ba/b[height<={h}]/b")
     return (f"bv*[height<={h}][ext=mp4]+ba[ext=m4a]/b[height<={h}][ext=mp4]/"
@@ -86,7 +110,7 @@ def download(url: str, workdir: Path, source: str, quality: str = DEFAULT_QUALIT
         "no_warnings": True,
         # sem insistir: se o X bloquear, cai rápido pro plano B em vez de ficar tentando de novo
         "retries": 1, "extractor_retries": 1, "fragment_retries": 1, "socket_timeout": 15,
-        "noplaylist": source == "yt",  # tweet com vários vídeos vira "playlist"
+        "noplaylist": source in ("yt", "tt"),  # tweet/carrossel com vários vídeos vira "playlist"
     }
     if source == "yt":
         opts["js_runtimes"] = {"node": {}}  # imagem é Alpine: usa o Node como runtime JS
@@ -207,6 +231,15 @@ def _post_info(info: dict, source: str, url: str) -> dict:
         text = re.sub(r"\s*https://t\.co/\w+\s*$", "", text)
         handle = f"@{author}" if author else ""
         title = text.split("\n")[0][:80] or f"Vídeo de {handle or 'X'}"
+    elif source in ("tt", "ig"):
+        # TikTok/Instagram: a descrição é a legenda do post; o título costuma vir cortado
+        text = (entry.get("description") or entry.get("title") or "").strip()
+        user = entry.get("uploader_id") or entry.get("uploader") or entry.get("channel") or ""
+        handle = f"@{user}" if user and not str(user).startswith("@") and not str(user).isdigit() else str(user)
+        if source == "ig" and entry.get("uploader") and not entry.get("uploader_id"):
+            handle = f"@{entry['uploader']}"
+        name = "TikTok" if source == "tt" else "Instagram"
+        title = text.split("\n")[0][:80] or f"Vídeo de {handle or name}"
     else:
         text = (entry.get("title") or "").strip()
         handle = entry.get("channel") or entry.get("uploader") or ""
