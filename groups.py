@@ -130,8 +130,23 @@ async def admin_group_button(q, context, data: str) -> None:
 MODES = {"mention": "🙋 Só quando chamado", "all": "🔗 Todo link"}
 
 
+def default_mode() -> str:
+    """Modo global: vale pra todo grupo que não tem modo próprio."""
+    return SETTINGS.get("group_mode_default", "mention")
+
+
+def toggle_default_mode() -> str:
+    SETTINGS["group_mode_default"] = "all" if default_mode() == "mention" else "mention"
+    _save()
+    return SETTINGS["group_mode_default"]
+
+
 def group_mode(chat_id: int) -> str:
-    return _groups().get(str(chat_id), {}).get("mode", "mention")
+    return _groups().get(str(chat_id), {}).get("mode") or default_mode()
+
+
+def has_own_mode(chat_id: int) -> bool:
+    return bool(_groups().get(str(chat_id), {}).get("mode"))
 
 
 def toggle_mode(chat_id: int) -> str:
@@ -141,13 +156,21 @@ def toggle_mode(chat_id: int) -> str:
     return g["mode"]
 
 
+def reset_mode(chat_id: int) -> None:
+    _groups().get(str(chat_id), {}).pop("mode", None)
+    _save()
+
+
 def groups_page() -> tuple[str, InlineKeyboardMarkup]:
     gs = _groups()
-    rows = []
+    rows = [[_btn(f"🌐 Padrão de todos: {MODES[default_mode()]}", "gd")]]
     for k, g in gs.items():
-        row = [_btn(("✅ " if g.get("approved") else "⏳ ") + g.get("title", k)[:28], "noop")]
+        row = [_btn(("✅ " if g.get("approved") else "⏳ ") + g.get("title", k)[:24], "noop")]
         if g.get("approved"):
-            row.append(_btn(MODES[g.get("mode", "mention")], f"gm:{k}"))
+            own = bool(g.get("mode"))
+            row.append(_btn(MODES[group_mode(int(k))] + ("" if own else " ·padrão"), f"gm:{k}"))
+            if own:
+                row.append(_btn("↩️", f"gr:{k}"))
         else:
             row.append(_btn("✅", f"ga:{k}"))
         row.append(_btn("👋", f"gx:{k}"))
@@ -157,7 +180,8 @@ def groups_page() -> tuple[str, InlineKeyboardMarkup]:
             "🙋 Só quando chamado (padrão): responde quando alguém marca o bot (na mensagem com o link ou "
             "respondendo a ela) ou usa /baixar. Não briga com outro bot de download no grupo.\n"
             "🔗 Todo link: responde qualquer link. Use só se não tiver outro bot fazendo isso.\n"
-            "Toca no modo pra trocar.\n\n"
+            "🌐 O padrão vale pra todo grupo sem modo próprio. Tocar no modo de um grupo dá um modo só pra ele; "
+            "↩️ volta pro padrão.\n\n"
             "O bot só enxerga as mensagens com a privacidade desligada (@BotFather → /setprivacy → Disable) "
             "ou sendo admin do grupo." + ("" if gs else "\n\nNenhum grupo ainda: me adiciona num grupo."))
     return text, InlineKeyboardMarkup(rows)

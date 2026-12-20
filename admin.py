@@ -398,6 +398,16 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await q.answer(groups.MODES[mode])
         await _show(q, groups.groups_page(), edit=True)
         return
+    if data == "gd":  # modo padrão de todos os grupos
+        mode = groups.toggle_default_mode()
+        await q.answer("Padrão: " + groups.MODES[mode])
+        await _show(q, groups.groups_page(), edit=True)
+        return
+    if data.startswith("gr:"):  # grupo volta pro padrão
+        groups.reset_mode(int(data.split(":")[1]))
+        await q.answer("Voltou pro padrão")
+        await _show(q, groups.groups_page(), edit=True)
+        return
 
     # cotas
     if data.startswith(("qu:", "qd:", "qm:", "qr:")):
