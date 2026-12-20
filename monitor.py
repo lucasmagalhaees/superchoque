@@ -93,6 +93,11 @@ def status_text() -> str:
         d = _disk(path)
         if d:
             lines.append(f"{label}: {100 * d[0] / d[1]:.0f}%  ({_gb(d[0])} de {_gb(d[1])})")
+    try:
+        import jobq
+        lines.append(f"🧵 Fila: {jobq.stats_line()}")
+    except Exception:
+        pass
     days = _days_to_full()
     lines.append(f"📈 Volume enche em: {'~%.0f dias' % days if days else 'não tá crescendo'}")
     lines += ["", f"Alertas: CPU>{CPU_MAX:g}% por {CPU_MINUTES:g}min · RAM>{RAM_MAX:g}% · "

@@ -14,8 +14,10 @@ import stats
 from config import ADMIN_ID
 from users import (
     PERM_KINDS, QUOTAS, SETTINGS, USERS, _move, _names, _save, can, default_quota, display_name,
-    fill_missing_names, get_quota, is_admin, perm_icons, quota_text, set_quota, toggle_perm,
+    RATE_OPTIONS, fill_missing_names, get_quota, is_admin, perm_icons, quota_text, rate_seconds, set_quota,
+    set_rate, toggle_perm,
 )
+from config import COOLDOWN
 
 log = logging.getLogger("x-video-bot.admin")
 
@@ -113,9 +115,14 @@ def _user_page(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     qd = f"{q['daily']}/dia" if q["daily"] else "∞/dia"
     qm = f"{q['monthly_mb'] / 1024:g} GB/mês" if q["monthly_mb"] else "∞/mês"
     rows.append([_btn("🎧 Feed dele", f"fu:{uid}"), _btn(f"📏 Cota: {qd} · {qm}", f"qu:{uid}")])
+    own = SETTINGS.get("rate", {}).get(str(uid))
+    rows.append([_btn(("● " if own is None else "") + f"⏳ Padrão ({COOLDOWN}s)", f"rt:{uid}:d")])
+    rows.append([_btn(("● " if own == s else "") + label, f"rt:{uid}:{s}") for s, label in RATE_OPTIONS])
     rows.append([_btn("🗑️ Remover", f"rm:{uid}"), _btn("🚫 Bloquear", f"bl:{uid}")])
     rows.append([_btn("⬅️ Usuários", "dash")])
-    return f"⚙️ {name}\nid: {uid}\n{quota_text(uid)}\n\nPermissões (toca pra trocar):", _kb(rows)
+    gap = rate_seconds(uid)
+    return (f"⚙️ {name}\nid: {uid}\n{quota_text(uid)}\n⏳ Rate limit: "
+            f"{'sem limite' if gap <= 0 else f'1 link a cada {gap}s'}\n\nPermissões (toca pra trocar):"), _kb(rows)
 
 
 DAILY_OPTS = [(0, "∞"), (10, "10"), (30, "30"), (100, "100")]
@@ -573,6 +580,13 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     # permissões
+    if data.startswith("rt:"):  # rate limit da pessoa
+        _, uid, v = data.split(":")
+        set_rate(int(uid), None if v == "d" else int(v))
+        gap = rate_seconds(int(uid))
+        await q.answer("⏳ " + ("sem limite" if gap <= 0 else f"1 link a cada {gap}s"))
+        await _show(q, _user_page(int(uid)), edit=True)
+        return
     if data.startswith(("pu:", "tg:")):
         parts = data.split(":")
         uid = int(parts[1])

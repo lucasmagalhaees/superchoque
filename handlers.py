@@ -18,14 +18,14 @@ import jobq
 import stats
 import tools
 from admin import _btn, _kb, alert_spam, post_to_channel, request_access
-from config import ADMIN_ID, COOLDOWN, MAX_BYTES
+from config import ADMIN_ID, MAX_BYTES
 from downloader import (
     COOKIE_ENV, COOKIES, DEFAULT_QUALITY, QUALITIES, SHRINK_SEM, cache_drop, cache_get, cache_key, cache_put, download,
     find_links, link_get, link_id, make_caption, make_thumb, shrink, video_meta,
 )
 from users import (
     PERM_KINDS, PREFS, SETTINGS, _save, public_name, can, get_pref, is_allowed, quota_block, quota_text,
-    remember_name, set_pref,
+    rate_seconds, remember_name, set_pref,
 )
 
 log = logging.getLogger("x-video-bot.handlers")
@@ -206,9 +206,12 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     user_id = update.effective_user.id
-    await alert_spam(context, update.effective_user, stats.hit(user_id, len(links)))
+    reason = stats.hit(user_id, len(links))
+    if user_id != ADMIN_ID:
+        await alert_spam(context, update.effective_user, reason)
     now = time.monotonic()
-    wait = COOLDOWN - (now - _last_request.get(user_id, -COOLDOWN))
+    gap = rate_seconds(user_id)
+    wait = gap - (now - _last_request.get(user_id, -gap))
     if wait > 0:
         await alert_spam(context, update.effective_user, stats.throttled(user_id))
         await update.message.reply_text(f"⏳ Calma aí, tenta de novo em {int(wait) + 1}s.")
