@@ -23,7 +23,14 @@ def _load() -> dict:
 
 
 # Permissões por usuário: o que cada um pode usar. Quem não tem entrada pode tudo.
-PERM_KINDS = {"x": "🐦 Tweets", "yt": "▶️ Shorts", "tt": "🕺 TikTok", "ig": "📸 Instagram", "audio": "🎧 Podcasts"}
+PERM_KINDS = {"x": "🐦 Tweets", "yt": "▶️ Shorts", "tt": "🕺 TikTok", "ig": "📸 Instagram", "audio": "🎧 Podcasts",
+              "groups": "👥 Pôr em grupos"}
+# Permissões que começam DESLIGADAS pra quem é liberado (o admin liga no painel)
+DEFAULT_OFF = {"groups"}
+
+
+def default_perms() -> list[str]:
+    return [k for k in PERM_KINDS if k not in DEFAULT_OFF]
 
 
 def _load_key(key: str) -> dict:
@@ -58,11 +65,11 @@ def _save() -> None:
 
 
 def can(uid: int, kind: str) -> bool:
-    return uid == ADMIN_ID or kind in PERMS.get(uid, PERM_KINDS)
+    return uid == ADMIN_ID or kind in PERMS.get(uid, default_perms())
 
 
 def toggle_perm(uid: int, kind: str) -> None:
-    cur = list(PERMS.get(uid, PERM_KINDS))
+    cur = list(PERMS.get(uid, default_perms()))
     if kind in cur:
         cur.remove(kind)
     else:

@@ -9,7 +9,8 @@ def test_admin_pode_tudo():
 
 def test_aprovado_comeca_com_tudo_e_permissao_alterna():
     _move(50, "approved", "Fulano")
-    assert is_allowed(50) and all(can(50, k) for k in PERM_KINDS)
+    assert is_allowed(50) and all(can(50, k) for k in PERM_KINDS if k != "groups")
+    assert not can(50, "groups")  # pôr em grupo começa desligado
     toggle_perm(50, "yt")
     assert not can(50, "yt") and can(50, "x")
     toggle_perm(50, "yt")
@@ -23,7 +24,7 @@ def test_remover_limpa_permissoes():
     assert not is_allowed(51)
     assert 51 not in users.PERMS
     _move(51, "approved")
-    assert can(51, "audio")
+    assert can(51, "audio") and not can(51, "groups")
 
 
 def test_bloqueado_nao_eh_liberado():
