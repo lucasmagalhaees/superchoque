@@ -10,6 +10,7 @@ from telegram.ext import (
 
 import feedui
 import backup
+import breaker
 import jobq
 import jobs
 import monitor
@@ -18,7 +19,10 @@ import groups
 import podcast
 import tools
 import web  # noqa: F401  (registra as rotas do painel web no servidor do feed)
-from admin import admin_cmd, alert_spam, cmd_backup, cmd_channel, cmd_restore, on_button, on_my_chat_member
+from admin import (
+    admin_cmd, alert_spam, cmd_backup, cmd_channel, cmd_pause, cmd_restore, cmd_resume, on_button,
+    on_my_chat_member,
+)
 from config import ADMIN_ID, DATA_DIR, LOCAL_API, LOCAL_API_URL, TOKEN
 from handlers import (
     cmd_download_group, cmd_quality, cmd_quota, handle, help_text, need_perm, on_inline, on_media_button, only_allowed, start,
@@ -80,6 +84,8 @@ async def post_init(app) -> None:
         BotCommand("canal", "📢 Canal pros disparos"),
         BotCommand("web", "🌐 Link do painel web"),
         BotCommand("backup", "💾 Backup dos dados agora"),
+        BotCommand("pausar", "⛔ Pausar o bot (emergência)"),
+        BotCommand("retomar", "▶️ Retomar o bot"),
     ]
     try:
         await app.bot.set_my_commands(user_cmds, scope=BotCommandScopeAllPrivateChats())
@@ -97,6 +103,7 @@ def main() -> None:
         Application.builder().token(TOKEN)
         .read_timeout(60).write_timeout(600).concurrent_updates(True)
         .post_init(post_init)
+        .rate_limiter(breaker.BreakerLimiter())  # ⛔ circuit breaker em toda chamada da API
     )
     if LOCAL_API:
         logout_cloud_once()
@@ -117,6 +124,9 @@ def main() -> None:
         app.add_handler(CommandHandler(cmd, admin_cmd(page)))
     app.add_handler(CommandHandler("canal", cmd_channel))
     app.add_handler(CommandHandler("backup", cmd_backup))
+    app.add_handler(CommandHandler("pausar", cmd_pause))
+    app.add_handler(CommandHandler("retomar", cmd_resume))
+    app.add_error_handler(on_error)
     app.add_handler(CommandHandler("restaurar", cmd_restore))
     app.add_handler(CommandHandler("web", cmd_web))
     app.add_handler(CommandHandler(["ajustes", "qualidade"], only_allowed(cmd_quality)))
@@ -143,6 +153,13 @@ def main() -> None:
     log.info("bot no ar (admin: %s, liberados: %d, api: %s)", ADMIN_ID, len(USERS["approved"]),
              "local, até 2 GB" if LOCAL_API else "pública, até 20/50 MB")
     app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+
+
+async def on_error(update, context) -> None:
+    """Erro de bot pausado é esperado (envio bloqueado): não polui o log."""
+    if isinstance(context.error, breaker.BotPaused):
+        return
+    log.error("erro não tratado", exc_info=context.error)
 
 
 async def cmd_web(update: Update, context) -> None:

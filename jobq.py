@@ -15,6 +15,7 @@ MAX_AGE = 24 * 3600        # tarefa com mais de 1 dia não é retomada
 
 _jobs: dict[str, dict] = {}
 _handlers: dict = {}       # kind -> async fn(bot, payload, resumed: bool)
+_running: set = set()      # tasks rodando agora (pro circuit breaker cancelar)
 _loaded = False
 
 
@@ -61,15 +62,44 @@ def pending() -> dict[str, dict]:
 async def run(kind: str, bot, payload: dict) -> None:
     """Registra a tarefa, roda e tira da fila no fim (deu certo ou falhou de vez).
     Se o processo morrer no meio, ela fica no arquivo e o resume() roda de novo."""
+    import breaker
+    if breaker.is_paused():
+        return  # ⛔ bot pausado: não começa nada
     jid = add(kind, payload)
+    task = asyncio.current_task()
+    _running.add(task)
     try:
         await _handlers[kind](bot, payload, False)
     finally:
+        _running.discard(task)
         done(jid)
+
+
+def cancel_all() -> int:
+    """⛔ Circuit breaker: cancela tudo que tá rodando (menos quem chamou) e esvazia a fila."""
+    me = None
+    try:
+        me = asyncio.current_task()
+    except RuntimeError:
+        pass
+    n = 0
+    for t in list(_running):
+        if t is not me and not t.done():
+            t.cancel()
+            n += 1
+    if not _loaded:
+        _load()
+    _jobs.clear()
+    _save()
+    return n
 
 
 async def resume(bot) -> int:
     """Chamado quando o bot sobe: retoma o que ficou pela metade."""
+    import breaker
+    if breaker.is_paused():
+        log.warning("bot pausado: não retomo tarefas")
+        return 0
     jobs = pending()
     n = 0
     for jid, job in jobs.items():
@@ -84,11 +114,14 @@ async def resume(bot) -> int:
         n += 1
 
         async def _go(jid=jid, job=job, fn=fn):
+            task = asyncio.current_task()
+            _running.add(task)
             try:
                 await fn(bot, job["payload"], True)
             except Exception:
                 log.exception("falha ao retomar %s", jid)
             finally:
+                _running.discard(task)
                 done(jid)
         asyncio.get_running_loop().create_task(_go())
     if n:

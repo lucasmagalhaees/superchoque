@@ -181,6 +181,9 @@ async def cmd_download_group(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    import breaker
+    if breaker.is_paused() and update.effective_user and update.effective_user.id != ADMIN_ID:
+        return  # ⛔ pausado: ignora em silêncio
     if update.effective_chat.type in ("group", "supergroup"):
         await handle_group(update, context)
         return
@@ -474,8 +477,11 @@ async def _job_to_feed(bot, p: dict, resumed: bool) -> None:
 async def on_media_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Botões dos usuários: qualidade (q:), só o áudio (va:), pro feed (vf:), preferência (uq:)."""
     import podcast
+    import breaker
     q = update.callback_query
     uid = update.effective_user.id
+    if breaker.is_paused() and uid != ADMIN_ID:
+        return
     if not is_allowed(uid):
         await q.answer("Sem acesso.", show_alert=True)
         return
@@ -651,8 +657,11 @@ _inline_jobs: set[str] = set()
 
 async def on_inline(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     from telegram import InlineQueryResultArticle, InlineQueryResultCachedVideo, InputTextMessageContent
+    import breaker
     iq = update.inline_query
     uid = iq.from_user.id
+    if breaker.is_paused():
+        return
     if not is_allowed(uid):
         await iq.answer([], cache_time=0, is_personal=True,
                         button=_switch_pm("🔒 Pedir acesso ao bot", "start"))
