@@ -228,13 +228,27 @@ def _report(fn, back="home", refresh="") -> tuple[str, InlineKeyboardMarkup]:
     return fn(), _kb([[_btn("⬅️ Painel", back), _btn("🔄 Atualizar", refresh)]])
 
 
+def _stats_page() -> tuple[str, InlineKeyboardMarkup]:
+    names = _names()
+    rows, row = [], []
+    for uid, _, _ in stats.ranking()[:10]:
+        row.append(_btn(f"👤 {stats._short(names.get(int(uid), uid))}"[:30], f"su:{uid}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([_btn("⬅️ Painel", "home"), _btn("🔄 Atualizar", "stats")])
+    return stats.report(names), _kb(rows)
+
+
 PAGES = {
     "home": lambda: _home(),
     "dash": lambda: _dash(),
     "fl": lambda: _feeds_list(),
     "ch": lambda: _channel_page(),
     "gp": lambda: groups.groups_page(),
-    "stats": lambda: _report(lambda: stats.report(_names()), refresh="stats"),
+    "stats": lambda: _stats_page(),
     "costs": lambda: _report(lambda: stats.costs_report(_names()), refresh="costs"),
     "sys": lambda: _report(monitor.status_text, refresh="sys"),
 }
@@ -379,6 +393,12 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if data in ("dash", "fl", "stats", "costs", "home"):
             await fill_missing_names(context.bot)
         await _show(q, PAGES[data](), edit=True)
+        return
+
+    if data.startswith("su:"):  # métricas de uma pessoa
+        await q.answer()
+        await _show(q, (stats.user_report(int(data[3:]), _names()),
+                        _kb([[_btn("⬅️ Métricas", "stats"), _btn("🔄", data)]])), edit=True)
         return
 
     # disparo pro canal (botão embaixo do vídeo)

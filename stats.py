@@ -154,6 +154,8 @@ def _ago(ts: float | None) -> str:
     if not ts:
         return "nunca"
     s = time.time() - ts
+    if s < 60:
+        return "agora"
     if s < 3600:
         return f"há {int(s // 60)} min"
     if s < 86400:
@@ -161,38 +163,82 @@ def _ago(ts: float | None) -> str:
     return f"há {int(s // 86400)} d"
 
 
-def report(names: dict[int, str]) -> str:
-    """Texto do painel de métricas. names: {uid: 'Nome (@user)'}."""
-    if not _stats:
-        return "📊 Métricas\n\nNinguém usou o bot ainda."
-    rows = []
-    for uid, u in _stats.items():
-        week = _sum_days(u, 7)
-        score = week.get("x", 0) + week.get("yt", 0) + week.get("audio", 0)
-        rows.append((score, uid, u, week))
-    rows.sort(key=lambda r: r[0], reverse=True)
+COUNT_KEYS = ("x", "yt", "tt", "ig", "audio")
 
-    total_today: dict = {}
+
+def _short(name) -> str:
+    """'Fulano (@fulano)' -> '@fulano'; sem @ fica o nome."""
+    name = str(name)
+    if name.endswith(")") and "(@" in name:
+        return name[name.rindex("(@") + 1:-1]
+    return name[:24]
+
+
+def _reqs(c: dict) -> int:
+    return sum(c.get(k, 0) for k in COUNT_KEYS)
+
+
+def _sum_all(days: int) -> dict:
+    out: dict = {}
     for u in _stats.values():
-        for k, v in u.get("days", {}).get(_today(), {}).items():
-            total_today[k] = total_today.get(k, 0) + v
+        for k, v in _sum_days(u, days).items():
+            out[k] = out.get(k, 0) + v
+    return out
 
-    lines = [
-        "📊 Métricas",
+
+def ranking() -> list[tuple[str, dict, dict]]:
+    """[(uid, semana, usuário)] do mais ativo nos últimos 7 dias pro menos."""
+    rows = [(uid, _sum_days(u, 7), u) for uid, u in _stats.items()]
+    rows.sort(key=lambda r: (_reqs(r[1]), r[1].get("bytes", 0), r[2].get("last", 0)), reverse=True)
+    return rows
+
+
+def report(names: dict[int, str]) -> str:
+    """Painel de métricas: capacidade/ritmo em cima, totais e ranking compacto embaixo."""
+    import capacity
+    lines = [capacity.report(), ""]
+    if not _stats:
+        return "\n".join(lines + ["Ninguém usou o bot ainda."])
+    today, week, month = _sum_all(1), _sum_all(7), _sum_all(30)
+    lines += [
+        "📊 Uso (todos)",
+        f"  hoje: {_reqs(today)} pedidos · {_mb(today.get('bytes', 0))}",
+        f"  7 dias: {_reqs(week)} pedidos · {_mb(week.get('bytes', 0))}",
+        f"  30 dias: {_reqs(month)} pedidos · {_mb(month.get('bytes', 0))}",
+        "",
+        "👥 Quem mais usou (7 dias) — toca no nome pra ver o detalhe",
+    ]
+    total_week = _reqs(week) or 1
+    rank = ranking()
+    for i, (uid, wk, u) in enumerate(rank[:10], 1):
+        n = _reqs(wk)
+        lines.append(f"  {i}. {_short(names.get(int(uid), uid))} — {n} ({n / total_week:.0%}) · "
+                     f"{_mb(wk.get('bytes', 0))} · {_ago(u.get('last'))}")
+    if len(rank) > 10:
+        lines.append(f"  … +{len(rank) - 10} pessoa(s)")
+    return "\n".join(lines)[:4000]
+
+
+def user_report(uid: int, names: dict[int, str]) -> str:
+    u = _stats.get(str(uid))
+    name = names.get(uid, uid)
+    if not u:
+        return f"👤 {name}\n\nAinda não usou o bot."
+    m = month_costs()
+    mine = next((b for b, x, _ in m["per_user"] if str(x) == str(uid)), 0)
+    share = f"{mine / m['egress_total']:.0%}" if m["egress_total"] else "0%"
+    return "\n".join([
+        f"👤 {name}",
+        f"visto {_ago(u.get('last'))}",
         "🐦 X · ▶️ Shorts · 🕺 TikTok · 📸 Insta · 🎧 áudios · volume · ❌ erros · ⏳ rate limit · 🔒 feed barrado",
         "",
-        f"Hoje (todos): {_line(total_today)}",
+        f"hoje: {_line(u.get('days', {}).get(_today(), {}))}",
+        f"7 dias: {_line(_sum_days(u, 7))}",
+        f"30 dias: {_line(_sum_days(u, 30))}",
+        f"total: {_line(u.get('total', {}))}",
         "",
-    ]
-    for _, uid, u, week in rows:
-        name = names.get(int(uid), uid)
-        lines += [
-            f"👤 {name} — visto {_ago(u.get('last'))}",
-            f"   hoje:  {_line(u.get('days', {}).get(_today(), {}))}",
-            f"   7 dias: {_line(week)}",
-            f"   total: {_line(u.get('total', {}))}",
-        ]
-    return "\n".join(lines)[:4000]  # limite de mensagem do Telegram
+        f"📤 Tráfego no mês: {_mb(mine)} ({share} do total, US$ {mine / 1024 ** 3 * EGRESS_USD_GB:.3f})",
+    ])
 
 
 _load()
@@ -221,7 +267,8 @@ def _month_days(u: dict, prefix: str) -> dict:
     return out
 
 
-def costs_report(names: dict[int, str]) -> str:
+def month_costs() -> dict:
+    """Custo e tráfego do mês: até agora e projeção no ritmo atual."""
     now = datetime.now(TZ)
     prefix = now.strftime("%Y-%m")
     # dias no mês
@@ -249,6 +296,15 @@ def costs_report(names: dict[int, str]) -> str:
     so_far = fixed_month * frac + egress_cost
     # projeção do tráfego usa no mínimo 1 dia de amostra, senão explode no 1º dia
     projected = fixed_month + egress_cost / max(frac, 1 / days_in_month)
+    return {"now": now, "fixed": fixed_month, "egress_total": egress_total, "gb": gb, "egress_cost": egress_cost,
+            "so_far": so_far, "projected": projected, "per_user": per_user,
+            "gb_projected": gb / max(frac, 1 / days_in_month)}
+
+
+def costs_report(names: dict[int, str]) -> str:
+    c = month_costs()
+    now, gb, egress_cost, so_far, projected = c["now"], c["gb"], c["egress_cost"], c["so_far"], c["projected"]
+    per_user, egress_total = c["per_user"], c["egress_total"]
 
     lines = [
         f"💰 Custos — {now.strftime('%m/%Y')} (estimativa)",
