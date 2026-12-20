@@ -179,7 +179,10 @@ async def unfollow_button(q, uid: int, cid: str) -> None:
 
 async def check_once(bot, session: aiohttp.ClientSession) -> int:
     """Uma rodada: acha Shorts novos e manda pra quem segue. Devolve quantos envios fez."""
+    import breaker
     sent = 0
+    if breaker.is_paused():
+        return 0
     for cid, ch in list(_all().items()):
         try:
             entries = await fetch_rss(session, cid)

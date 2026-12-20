@@ -66,9 +66,12 @@ def _btn(text: str, data: str) -> InlineKeyboardButton:
 
 
 def _home() -> tuple[str, InlineKeyboardMarkup]:
+    import breaker
     ch = SETTINGS.get("channel_title")
+    paused = breaker.is_paused()
     text = (
-        "👑 Painel do admin\n\n"
+        ("⛔ BOT PAUSADO: " + breaker.pause_reason() + "\n\n" if paused else "")
+        + "👑 Painel do admin\n\n"
         f"👥 {len(USERS['approved'])} liberado(s) · ⏳ {len(USERS['pending'])} pendente(s) · "
         f"🚫 {len(USERS['blocked'])} bloqueado(s)\n"
         f"📢 Canal: {ch or 'nenhum'}"
@@ -79,6 +82,7 @@ def _home() -> tuple[str, InlineKeyboardMarkup]:
         [_btn("📊 Métricas", "stats"), _btn("💰 Custos", "costs")],
         [_btn("🖥️ Sistema", "sys"), _btn("📢 Canal", "ch")],
         [_btn(f"👥 Grupos ({len(groups.approved_groups())})", "gp")],
+        [_btn("▶️ Retomar o bot", "cbr") if paused else _btn("⛔ Pausar o bot (emergência)", "cbp")],
         [_btn("📏 Cota padrão", "qu:def"), _btn("💾 Backup agora", "bk")],
     ]
     return text, _kb(rows)
@@ -270,6 +274,29 @@ def _set_channel(cid: int | None, title: str | None = None) -> None:
     _save()
 
 
+async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/pausar: desliga tudo na hora (sem confirmação: é o botão de emergência)."""
+    if not is_admin(update):
+        return
+    import breaker
+    n = breaker.pause("pelo admin (/pausar)")
+    await update.message.reply_text(
+        f"⛔ Bot PAUSADO. {n} tarefa(s) cancelada(s), fila esvaziada. Ninguém recebe nada.\n"
+        "Continua pausado mesmo se reiniciar. Pra voltar: /retomar",
+        reply_markup=_kb([[_btn("▶️ Retomar", "cbr")]]))
+
+
+async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    import breaker
+    if not breaker.is_paused():
+        await update.message.reply_text("O bot não tá pausado.")
+        return
+    breaker.resume()
+    await update.message.reply_text("▶️ Bot retomado.")
+
+
 async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update):
         return
@@ -387,6 +414,24 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             _set_channel(None)
             await q.answer("Canal desconectado.")
         await _show(q, _channel_page(), edit=True)
+        return
+
+    # ⛔ circuit breaker
+    if data in ("cbp", "cbp!", "cbr"):
+        import breaker
+        if data == "cbp":
+            await q.answer()
+            await _show(q, ("⛔ Pausar o bot? Ninguém recebe nada e as tarefas em andamento são canceladas, "
+                            "até você retomar.", _kb([[_btn("⛔ Sim, pausar", "cbp!"), _btn("Cancelar", "home")]])),
+                        edit=True)
+            return
+        if data == "cbp!":
+            n = breaker.pause("pelo admin")
+            await q.answer(f"⛔ Pausado ({n} tarefa(s) cancelada(s))", show_alert=True)
+        else:
+            breaker.resume()
+            await q.answer("▶️ Bot retomado")
+        await _show(q, _home(), edit=True)
         return
 
     # grupos: liberar / sair
