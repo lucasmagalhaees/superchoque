@@ -140,3 +140,22 @@ def test_grupo_ignora_outro_bot_e_midia(monkeypatch):
     assert not _run_group(monkeypatch, _gmsg("https://x.com/a/status/9"), chat_id=-601, is_bot=True)
     assert not _run_group(monkeypatch, _gmsg("https://x.com/a/status/9", video=object()), chat_id=-601)
     assert not _run_group(monkeypatch, _gmsg("https://x.com/a/status/9"), chat_id=-602)  # não liberado
+
+
+def test_modo_global_e_por_grupo():
+    groups.set_group(-700, "A", approved=True)
+    groups.set_group(-701, "B", approved=True)
+    users.SETTINGS.pop("group_mode_default", None)
+    assert groups.group_mode(-700) == "mention"
+    assert groups.toggle_default_mode() == "all"
+    assert groups.group_mode(-700) == "all" and groups.group_mode(-701) == "all"
+    groups.toggle_mode(-701)  # B ganha modo próprio
+    assert groups.group_mode(-701) == "mention" and groups.has_own_mode(-701)
+    groups.toggle_default_mode()
+    groups.toggle_default_mode()
+    assert groups.group_mode(-701) == "mention"  # próprio não muda com o padrão
+    groups.reset_mode(-701)
+    assert groups.group_mode(-701) == groups.default_mode()
+    text, kb = groups.groups_page()
+    assert kb.inline_keyboard[0][0].callback_data == "gd"
+    users.SETTINGS.pop("group_mode_default", None)
