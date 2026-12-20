@@ -9,7 +9,7 @@ primary_region = 'iad'
   PUBLIC_URL = 'https://superchoquebot.fly.dev'
   PORT = '8080'
   FEED_TTL_DAYS = '0'  # 0 = episódio nunca expira
-  FEED_PART_MINUTES = '60'
+  FEED_PART_MINUTES = '0'  # 0 = episódio inteiro (Local Bot API aguenta até 2 GB)
   COST_MACHINE_USD_MONTH = '7.39'  # shared-cpu-2x 1GB
   COST_VOLUME_GB = '5'
 

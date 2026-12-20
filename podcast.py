@@ -35,7 +35,7 @@ MAX_EPISODES = int(os.environ.get("FEED_MAX_EPISODES", "30"))  # por usuário
 LOCAL_API = bool(os.environ.get("TELEGRAM_API_ID") and os.environ.get("TELEGRAM_API_HASH"))
 # download: 20 MB na API pública, 2 GB no Local Bot API Server
 MAX_DOWNLOAD = (2000 if LOCAL_API else 20) * 1024 * 1024
-PART_MINUTES = float(os.environ.get("FEED_PART_MINUTES", "60"))  # 0 = não corta
+PART_MINUTES = float(os.environ.get("FEED_PART_MINUTES", "0"))  # 0 = não corta
 # Recodifica pra MP3 leve (voz não precisa de 192 kbps): arquivo ~3x menor, começa a tocar bem mais rápido.
 # "0" = mantém o original.
 FEED_BITRATE = os.environ.get("FEED_BITRATE", "64k")
