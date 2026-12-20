@@ -165,6 +165,28 @@ def public_name(uid: int) -> str:
     return m.group(1) if m else name
 
 
+RATE_OPTIONS = [(0, "Sem"), (5, "5s"), (10, "10s"), (30, "30s"), (60, "1 min")]
+
+
+def rate_seconds(uid: int) -> int:
+    """Intervalo mínimo entre links. Admin: sem limite (a fila amortece)."""
+    if uid == ADMIN_ID:
+        return 0
+    from config import COOLDOWN
+    v = SETTINGS.get("rate", {}).get(str(uid))
+    return COOLDOWN if v is None else int(v)
+
+
+def set_rate(uid: int, secs: int | None) -> None:
+    """secs=None volta pro padrão."""
+    r = SETTINGS.setdefault("rate", {})
+    if secs is None:
+        r.pop(str(uid), None)
+    else:
+        r[str(uid)] = int(secs)
+    _save()
+
+
 def _names() -> dict[int, str]:
     out = {ADMIN_ID: "você (admin)"}
     for k in USERS:

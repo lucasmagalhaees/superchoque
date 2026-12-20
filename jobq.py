@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import time
+import os
 import uuid
 
 from config import DATA_DIR
@@ -16,6 +17,11 @@ MAX_AGE = 24 * 3600        # tarefa com mais de 1 dia não é retomada
 _jobs: dict[str, dict] = {}
 _handlers: dict = {}       # kind -> async fn(bot, payload, resumed: bool)
 _running: set = set()      # tasks rodando agora (pro circuit breaker cancelar)
+# Fila de trabalho pesado: no máximo WORKERS ao mesmo tempo; o resto espera a vez (amortece rajadas).
+WORKERS = int(os.environ.get("QUEUE_WORKERS", "2"))
+HEAVY = {"video", "audio", "cut", "convert", "podcast_tg", "to_feed", "optimize"}
+_slots: asyncio.Semaphore | None = None
+_waiting = 0
 _loaded = False
 
 
@@ -59,6 +65,47 @@ def pending() -> dict[str, dict]:
     return dict(_jobs)
 
 
+def _sem() -> asyncio.Semaphore:
+    global _slots
+    if _slots is None:
+        _slots = asyncio.Semaphore(WORKERS)
+    return _slots
+
+
+def stats_line() -> str:
+    busy = WORKERS - _sem()._value
+    return f"{busy}/{WORKERS} rodando · {_waiting} na fila"
+
+
+async def _slot(kind: str, bot, payload: dict):
+    """Espera a vez na fila (só trabalho pesado). Avisa a posição na mensagem de status."""
+    global _waiting
+    sem = _sem()
+    if kind not in HEAVY:
+        return None
+    if sem.locked():
+        _waiting += 1
+        pos = _waiting
+        if bot and payload.get("status_id") and payload.get("chat_id"):
+            try:
+                await bot.edit_message_text(f"⏳ Na fila ({pos - 1} na frente)… já já é a sua vez.",
+                                            payload["chat_id"], payload["status_id"])
+            except Exception:
+                pass
+        try:
+            await sem.acquire()
+        finally:
+            _waiting -= 1
+        if bot and payload.get("status_id") and payload.get("chat_id"):
+            try:
+                await bot.edit_message_text("⏬ Sua vez! Baixando…", payload["chat_id"], payload["status_id"])
+            except Exception:
+                pass
+    else:
+        await sem.acquire()
+    return sem
+
+
 async def run(kind: str, bot, payload: dict) -> None:
     """Registra a tarefa, roda e tira da fila no fim (deu certo ou falhou de vez).
     Se o processo morrer no meio, ela fica no arquivo e o resume() roda de novo."""
@@ -68,9 +115,15 @@ async def run(kind: str, bot, payload: dict) -> None:
     jid = add(kind, payload)
     task = asyncio.current_task()
     _running.add(task)
+    sem = None
     try:
+        sem = await _slot(kind, bot, payload)
+        if breaker.is_paused():
+            return
         await _handlers[kind](bot, payload, False)
     finally:
+        if sem:
+            sem.release()
         _running.discard(task)
         done(jid)
 
@@ -116,11 +169,15 @@ async def resume(bot) -> int:
         async def _go(jid=jid, job=job, fn=fn):
             task = asyncio.current_task()
             _running.add(task)
+            sem = None
             try:
+                sem = await _slot(job["kind"], None, job["payload"])
                 await fn(bot, job["payload"], True)
             except Exception:
                 log.exception("falha ao retomar %s", jid)
             finally:
+                if sem:
+                    sem.release()
                 _running.discard(task)
                 done(jid)
         asyncio.get_running_loop().create_task(_go())

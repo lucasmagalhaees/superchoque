@@ -331,7 +331,7 @@ async def on_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text(blocked)
         return
     reason = stats.hit(update.effective_user.id)
-    if reason:
+    if reason and update.effective_user.id != users.ADMIN_ID:
         alert = context.application.bot_data.get("alert_spam") if context else None
         if alert:
             await alert(context, update.effective_user, reason)
