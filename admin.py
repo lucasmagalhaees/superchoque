@@ -393,6 +393,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if data.startswith(("ga:", "gx:")):
         await groups.admin_group_button(q, context, data)
         return
+    if data.startswith("gm:"):  # trocar modo do grupo
+        mode = groups.toggle_mode(int(data.split(":")[1]))
+        await q.answer(groups.MODES[mode])
+        await _show(q, groups.groups_page(), edit=True)
+        return
 
     # cotas
     if data.startswith(("qu:", "qd:", "qm:", "qr:")):

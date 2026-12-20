@@ -96,24 +96,47 @@ def test_botao_favorito_no_video():
     assert kb.inline_keyboard[0][0].text.startswith("⭐ Mandar pra Bunker")
 
 
-def test_link_no_grupo_liberado_vira_video(monkeypatch):
+def _gmsg(text, reply=None, is_bot=False, video=None):
+    m = types.SimpleNamespace(text=text, caption=None, message_id=5, via_bot=None, video=video, animation=None,
+                              document=None, photo=None, reply_to_message=reply)
+
+    async def reply_text(t, **k):
+        m.replied = t
+    m.reply_text = reply_text
+    return m
+
+
+def _run_group(monkeypatch, msg, chat_id=-600, is_bot=False):
     import handlers
-    groups.set_group(-600, "G", approved=True)
     calls = []
 
     async def fake_run(kind, bot, payload):
         calls.append(payload)
     monkeypatch.setattr(handlers.jobq, "run", fake_run)
+    monkeypatch.setattr(groups, "_last_in_group", {})
+    upd = types.SimpleNamespace(message=msg, effective_chat=types.SimpleNamespace(id=chat_id, type="supergroup"),
+                                effective_user=types.SimpleNamespace(id=123, is_bot=is_bot))
+    asyncio.run(handlers.handle(upd, types.SimpleNamespace(bot=types.SimpleNamespace(username="superherostaticbot"))))
+    return calls
 
-    class Msg:
-        text = "olha https://x.com/a/status/9"
-        caption = None
-        message_id = 5
-    upd = types.SimpleNamespace(message=Msg(), effective_chat=types.SimpleNamespace(id=-600, type="supergroup"),
-                                effective_user=types.SimpleNamespace(id=123))
-    asyncio.run(handlers.handle(upd, types.SimpleNamespace(bot=None)))
-    assert calls and calls[0]["chat_id"] == -600 and calls[0]["group"] and calls[0]["reply_to"] == 5
-    calls.clear()
-    upd.effective_chat.id = -601  # grupo não liberado
-    asyncio.run(handlers.handle(upd, types.SimpleNamespace(bot=None)))
-    assert not calls
+
+def test_grupo_modo_chamado_padrao(monkeypatch):
+    groups.set_group(-600, "G", approved=True)
+    assert groups.group_mode(-600) == "mention"
+    assert not _run_group(monkeypatch, _gmsg("olha https://x.com/a/status/9"))  # sem chamar: ignora
+    calls = _run_group(monkeypatch, _gmsg("@superherostaticbot https://x.com/a/status/9"))
+    assert calls and calls[0]["chat_id"] == -600 and calls[0]["group"]
+    # marcar o bot respondendo a mensagem que tem o link
+    src = types.SimpleNamespace(text="https://youtube.com/shorts/abcdefghijk", caption=None, message_id=2)
+    calls = _run_group(monkeypatch, _gmsg("@superherostaticbot", reply=src))
+    assert calls[0]["url"].endswith("abcdefghijk") and calls[0]["reply_to"] == 2
+
+
+def test_grupo_ignora_outro_bot_e_midia(monkeypatch):
+    groups.set_group(-601, "G2", approved=True)
+    groups.toggle_mode(-601)  # "all"
+    assert groups.group_mode(-601) == "all"
+    assert _run_group(monkeypatch, _gmsg("https://x.com/a/status/9"), chat_id=-601)
+    assert not _run_group(monkeypatch, _gmsg("https://x.com/a/status/9"), chat_id=-601, is_bot=True)
+    assert not _run_group(monkeypatch, _gmsg("https://x.com/a/status/9", video=object()), chat_id=-601)
+    assert not _run_group(monkeypatch, _gmsg("https://x.com/a/status/9"), chat_id=-602)  # não liberado
