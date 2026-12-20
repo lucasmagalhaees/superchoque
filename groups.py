@@ -13,7 +13,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 from config import ADMIN_ID
-from users import PREFS, SETTINGS, _save, display_name, get_pref, is_allowed
+from users import PREFS, SETTINGS, _save, can, display_name, get_pref, is_allowed
 
 log = logging.getLogger("x-video-bot.groups")
 
@@ -75,6 +75,13 @@ async def on_group_membership(update: Update, context: ContextTypes.DEFAULT_TYPE
         if not (who and is_allowed(who.id)):
             await context.bot.send_message(chat.id, "🔒 Esse bot é privado. Saindo 👋")
             await context.bot.leave_chat(chat.id)
+            return True
+        if not can(who.id, "groups"):  # liberado, mas sem permissão de pôr o bot em grupo
+            await context.bot.send_message(chat.id, "🔒 Você não tem permissão pra me adicionar em grupos. Saindo 👋")
+            await context.bot.leave_chat(chat.id)
+            await context.bot.send_message(
+                ADMIN_ID, f"👥 {display_name(who)} tentou me pôr no grupo “{chat.title}”, mas não tem a "
+                          "permissão 👥 Pôr em grupos. Saí. (Dá pra liberar em /usuarios → nome.)")
             return True
         set_group(chat.id, chat.title or str(chat.id), approved=False, added_by=who.id)
         await context.bot.send_message(

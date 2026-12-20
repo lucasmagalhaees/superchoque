@@ -33,8 +33,17 @@ def test_grupo_adicionado_por_desconhecido_sai():
     assert bot.left == [-100] and not groups.group_approved(-100)
 
 
+def test_liberado_sem_permissao_de_grupo_faz_o_bot_sair():
+    users._move(699, "approved", "Sem grupo")
+    bot = Bot()
+    asyncio.run(groups.on_group_membership(_upd(-150, "Qualquer", "member", 699), types.SimpleNamespace(bot=bot)))
+    assert bot.left == [-150] and not groups.group_approved(-150)
+    assert any(c == users.ADMIN_ID and "não tem a permissão" in t for c, t in bot.sent)
+
+
 def test_grupo_adicionado_por_liberado_pede_aprovacao_e_admin_libera():
     users._move(700, "approved", "Membro")
+    users.toggle_perm(700, "groups")
     bot = Bot()
     asyncio.run(groups.on_group_membership(_upd(-200, "Patuléia", "member", 700), types.SimpleNamespace(bot=bot)))
     assert not groups.group_approved(-200)
