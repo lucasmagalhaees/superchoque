@@ -24,7 +24,7 @@ from downloader import (
     find_links, link_get, link_id, make_caption, make_thumb, shrink, video_meta,
 )
 from users import (
-    PERM_KINDS, PREFS, SETTINGS, _names, _save, can, get_pref, is_allowed, quota_block, quota_text,
+    PERM_KINDS, PREFS, SETTINGS, _save, public_name, can, get_pref, is_allowed, quota_block, quota_text,
     remember_name, set_pref,
 )
 
@@ -298,7 +298,7 @@ async def _job_video(bot, p: dict, resumed: bool) -> None:
         if not p.get("group") and get_pref(user_id, "fav_auto") and groups.favorite(user_id):
             for m in sent:  # ⭐ automático: já manda pro grupo favorito
                 try:
-                    await groups.send_to_favorite(bot, user_id, _names().get(user_id, "alguém"),
+                    await groups.send_to_favorite(bot, user_id, public_name(user_id),
                                                   m.chat_id, m.message_id, m.caption)
                 except Exception:
                     log.exception("falha no envio automático pro favorito")
@@ -533,7 +533,7 @@ async def on_media_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     if kind == "fg":  # ⭐ mandar pro grupo favorito
         try:
-            title = await groups.send_to_favorite(context.bot, uid, _names().get(uid, "alguém"),
+            title = await groups.send_to_favorite(context.bot, uid, public_name(uid),
                                                   q.message.chat_id, q.message.message_id, q.message.caption)
             await q.answer(f"⭐ Mandado pra {title}!")
         except LookupError:
@@ -616,10 +616,10 @@ def settings_page(uid: int):
         rows += [[_btn(f"⭐ Favorito: {fav['title'][:30]}", "noop_user")],
                  [_btn(f"🤖 Mandar tudo automático: {'✅' if auto else '❌'}", "uf:auto"),
                   _btn("❌ Tirar", "uf:off")]]
-    fav_line = (f"⭐ Grupo favorito: {fav['title']}" if fav else
-                "⭐ Grupo favorito: nenhum (manda /favorito dentro do grupo)")
+    fav_line = (f"⭐ Grupo favorito: {fav['title']}\n" if fav else
+                "⭐ Grupo favorito: nenhum (manda /favorito dentro do grupo)\n" if can(uid, "fav") else "")
     text = (f"⚙️ Ajustes\n\n🎬 Qualidade: {dict(q_opts).get(cur_q, cur_q)}\n"
-            f"📝 Legenda: {CAPTION_MODES.get(cur_c, cur_c)}\n{fav_line}\n\n"
+            f"📝 Legenda: {CAPTION_MODES.get(cur_c, cur_c)}\n{fav_line}\n"
             "Mais qualidade = arquivo maior (demora mais e gasta mais dados).")
     return text, _kb(rows)
 
