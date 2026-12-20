@@ -148,6 +148,11 @@ def _check() -> list[tuple[str, str | None]]:
         events.append((key, f"💾 {label} em {pct:.0f}% ({_gb(d[0])} de {_gb(d[1])}). {hint}"
                        if pct >= DISK_MAX else None))
 
+    try:
+        import capacity
+        capacity.sample(cpu, steal, ram, _disk(DATA_DIR))
+    except Exception:
+        log.exception("falha ao registrar capacidade")
     now = time.time()
     if now - _last_disk_sample >= 3600:
         d = _disk(DATA_DIR)
