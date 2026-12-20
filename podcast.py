@@ -35,7 +35,21 @@ MAX_EPISODES = int(os.environ.get("FEED_MAX_EPISODES", "30"))  # por usuário
 LOCAL_API = bool(os.environ.get("TELEGRAM_API_ID") and os.environ.get("TELEGRAM_API_HASH"))
 # download: 20 MB na API pública, 2 GB no Local Bot API Server
 MAX_DOWNLOAD = (2000 if LOCAL_API else 20) * 1024 * 1024
-PART_MINUTES = float(os.environ.get("FEED_PART_MINUTES", "0"))  # 0 = não corta
+PART_MINUTES = float(os.environ.get("FEED_PART_MINUTES", "0"))  # padrão; o admin troca no /admin → 🎧 Feeds
+CUT_OPTIONS = [(0, "Inteiro"), (30, "30 min"), (60, "60 min"), (90, "90 min")]
+
+
+def part_minutes() -> float:
+    """Tamanho das partes (0 = não corta). Vale na hora, sem deploy."""
+    import users
+    v = users.SETTINGS.get("part_minutes")
+    return PART_MINUTES if v is None else float(v)
+
+
+def set_part_minutes(m: float) -> None:
+    import users
+    users.SETTINGS["part_minutes"] = m
+    users._save()
 # Recodifica pra MP3 leve (voz não precisa de 192 kbps): arquivo ~3x menor, começa a tocar bem mais rápido.
 # "0" = mantém o original.
 FEED_BITRATE = os.environ.get("FEED_BITRATE", "64k")
@@ -277,7 +291,7 @@ def split_audio(src: Path, workdir: Path, ext: str) -> list[Path]:
     """Corta em partes de PART_MINUTES sem recodificar (rápido e sem perder qualidade).
     Só corta se passar de 1,25x o tamanho da parte, pra não sobrar um pedacinho no fim."""
     dur = probe_duration(src)
-    part = PART_MINUTES * 60
+    part = part_minutes() * 60
     if part <= 0 or dur <= part * 1.25:
         return [src]
     pattern = workdir / f"part_%03d.{ext}"
@@ -429,7 +443,7 @@ async def ingest(uid: str, src: Path, workdir: Path, ext: str, mime: str, title:
 
     text = f"✅ “{title[:80]}” tá no seu feed ({_ttl_txt(uid)})."
     if total > 1:
-        text = f"✅ “{title[:80]}” entrou no feed em {total} partes de ~{PART_MINUTES:g} min ({_ttl_txt(uid)})."
+        text = f"✅ “{title[:80]}” entrou no feed em {total} partes de ~{part_minutes():g} min ({_ttl_txt(uid)})."
     # link do feed sempre junto
     text += f"\n\n🎧 Seu feed: {feed_url(int(uid))}"
     if len(eps) == total:  # primeira vez: explica como assinar
