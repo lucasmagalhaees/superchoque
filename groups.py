@@ -200,12 +200,17 @@ def group_cooldown_ok(chat_id: int) -> bool:
 # ---------------------------------------------------------------- ⭐ favorito
 
 def favorite(uid: int) -> dict | None:
+    if not can(uid, "fav"):
+        return None
     fav = get_pref(uid, "fav_chat")
     return fav if fav and group_approved(fav.get("id")) else None
 
 
 async def cmd_favorite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat, user = update.effective_chat, update.effective_user
+    if is_allowed(user.id) and not can(user.id, "fav"):
+        await update.message.reply_text("⭐ Grupo favorito precisa de permissão do admin.")
+        return
     if chat.type == "private":
         fav = favorite(user.id)
         await update.message.reply_text(

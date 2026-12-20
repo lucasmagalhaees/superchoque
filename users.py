@@ -1,3 +1,4 @@
+import re
 """Usuários, permissões e configurações gerais (users.json no volume)."""
 import json
 import os
@@ -24,9 +25,9 @@ def _load() -> dict:
 
 # Permissões por usuário: o que cada um pode usar. Quem não tem entrada pode tudo.
 PERM_KINDS = {"x": "🐦 Tweets", "yt": "▶️ Shorts", "tt": "🕺 TikTok", "ig": "📸 Instagram", "audio": "🎧 Podcasts",
-              "groups": "👥 Pôr em grupos"}
+              "groups": "👥 Pôr em grupos", "fav": "⭐ Grupo favorito"}
 # Permissões que começam DESLIGADAS pra quem é liberado (o admin liga no painel)
-DEFAULT_OFF = {"groups"}
+DEFAULT_OFF = {"groups", "fav"}
 
 
 def default_perms() -> list[str]:
@@ -131,6 +132,9 @@ def display_name(user) -> str:
 def remember_name(user) -> None:
     """Mantém nome/@ atualizado (ex.: quem entrou pelo secret antigo só tinha o id)."""
     name = display_name(user)
+    if user.id == ADMIN_ID and SETTINGS.get("admin_name") != name:
+        SETTINGS["admin_name"] = name
+        _save()
     for k in USERS:
         if user.id in USERS[k] and USERS[k][user.id] != name:
             USERS[k][user.id] = name
@@ -150,6 +154,15 @@ async def fill_missing_names(bot) -> None:
             full = " ".join(x for x in (chat.first_name, chat.last_name) if x) or str(uid)
             USERS[k][uid] = f"{full} (@{chat.username})" if chat.username else full
             _save()
+
+
+def public_name(uid: int) -> str:
+    """Como a pessoa aparece pros outros ("enviado por ..."): a @ se tiver, senão o nome."""
+    name = SETTINGS.get("admin_name") if uid == ADMIN_ID else _names().get(uid)
+    if not name:
+        return "alguém"
+    m = re.search(r"\((@\w+)\)$", name)
+    return m.group(1) if m else name
 
 
 def _names() -> dict[int, str]:

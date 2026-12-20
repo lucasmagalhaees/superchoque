@@ -68,6 +68,7 @@ def test_admin_adiciona_ja_libera():
 
 def test_favorito_e_envio():
     users._move(701, "approved", "Fã (@fa)")
+    users.toggle_perm(701, "fav")
     groups.set_group(-400, "Patuléia", approved=True)
     replies = []
 
@@ -90,6 +91,7 @@ def test_favorito_e_envio():
 def test_botao_favorito_no_video():
     import handlers
     users._move(702, "approved", "X")
+    users.toggle_perm(702, "fav")
     groups.set_group(-500, "Bunker", approved=True)
     users.PREFS.setdefault("702", {})["fav_chat"] = {"id": -500, "title": "Bunker"}
     kb = handlers._video_kb(702, "https://x.com/a/status/1", "x")

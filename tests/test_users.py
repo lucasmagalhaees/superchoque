@@ -1,3 +1,4 @@
+from users import DEFAULT_OFF as users_DEFAULT_OFF
 import users
 from users import ADMIN_ID, PERM_KINDS, _move, can, is_allowed, toggle_perm
 
@@ -9,7 +10,7 @@ def test_admin_pode_tudo():
 
 def test_aprovado_comeca_com_tudo_e_permissao_alterna():
     _move(50, "approved", "Fulano")
-    assert is_allowed(50) and all(can(50, k) for k in PERM_KINDS if k != "groups")
+    assert is_allowed(50) and all(can(50, k) for k in PERM_KINDS if k not in users_DEFAULT_OFF)
     assert not can(50, "groups")  # pôr em grupo começa desligado
     toggle_perm(50, "yt")
     assert not can(50, "yt") and can(50, "x")
