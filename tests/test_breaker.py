@@ -65,3 +65,14 @@ def test_pausar_cancela_tarefas_e_bloqueia_fila():
     asyncio.run(go())
     assert ran == [] and not jobq.pending()
     assert users.SETTINGS.get("paused") is True  # persiste
+
+
+def test_corte_configuravel_sem_deploy():
+    import podcast
+    podcast.set_part_minutes(30)
+    assert podcast.part_minutes() == 30 and users.SETTINGS["part_minutes"] == 30
+    podcast.set_part_minutes(0)
+    assert podcast.part_minutes() == 0
+    text, kb = __import__("admin")._feeds_list()
+    assert "inteiro" in text and any(b.callback_data == "fc:0" and b.text.startswith("●")
+                                     for row in kb.inline_keyboard for b in row)

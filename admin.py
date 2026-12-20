@@ -158,8 +158,12 @@ def _feeds_list() -> tuple[str, InlineKeyboardMarkup]:
         prazo = "∞" if ttl <= 0 else f"{ttl:g}d"
         lock = " 🔒" if podcast.single_device(uid) else ""
         rows.append([_btn(f"🎧 {names.get(uid, uid)} · {info['count']} ep · {prazo}{lock}", f"fu:{uid}")])
+    cut = podcast.part_minutes()
+    rows.append([_btn(("● " if cut == m else "") + label, f"fc:{m}") for m, label in podcast.CUT_OPTIONS])
     rows.append([_btn("⬅️ Painel", "home")])
-    return "🎧 Feeds\nCada pessoa tem o próprio feed e a própria configuração.", _kb(rows)
+    cut_txt = "não corta (episódio inteiro)" if cut <= 0 else f"corta em partes de {cut:g} min"
+    return ("🎧 Feeds\nCada pessoa tem o próprio feed e a própria configuração.\n\n"
+            f"✂️ Podcasts longos (vale pra todos): {cut_txt}"), _kb(rows)
 
 
 def _feed_page(uid: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -502,6 +506,12 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if data.startswith("fu:"):
         await q.answer()
         await _show(q, _feed_page(int(data.split(":")[1])), edit=True)
+        return
+    if data.startswith("fc:"):
+        m = float(data.split(":")[1])
+        podcast.set_part_minutes(m)
+        await q.answer("✂️ " + ("Episódio inteiro" if m <= 0 else f"Partes de {m:g} min"))
+        await _show(q, _feeds_list(), edit=True)
         return
     if data.startswith("fs:"):
         _, uid, action, *rest = data.split(":")
