@@ -21,7 +21,7 @@ import web  # noqa: F401  (registra as rotas do painel web no servidor do feed)
 from admin import admin_cmd, alert_spam, cmd_backup, cmd_channel, cmd_restore, on_button, on_my_chat_member
 from config import ADMIN_ID, DATA_DIR, LOCAL_API, LOCAL_API_URL, TOKEN
 from handlers import (
-    cmd_quality, cmd_quota, handle, help_text, need_perm, on_inline, on_media_button, only_allowed, start,
+    cmd_download_group, cmd_quality, cmd_quota, handle, help_text, need_perm, on_inline, on_media_button, only_allowed, start,
 )
 from users import USERS, _names, can
 
@@ -85,7 +85,8 @@ async def post_init(app) -> None:
         await app.bot.set_my_commands(user_cmds, scope=BotCommandScopeAllPrivateChats())
         await app.bot.set_my_commands(admin_cmds, scope=BotCommandScopeChat(ADMIN_ID))
         from telegram import BotCommandScopeAllGroupChats
-        await app.bot.set_my_commands([BotCommand("favorito", "⭐ Usar esse grupo como favorito")],
+        await app.bot.set_my_commands([BotCommand("baixar", "Baixar o vídeo de um link (ou responde a mensagem)"),
+                                       BotCommand("favorito", "⭐ Usar esse grupo como favorito")],
                                       scope=BotCommandScopeAllGroupChats())
     except Exception:
         log.exception("não consegui registrar o menu de comandos")
@@ -123,6 +124,7 @@ def main() -> None:
     app.add_handler(CommandHandler("buscar", only_allowed(tools.cmd_search)))
     app.add_handler(CommandHandler("salvos", only_allowed(tools.cmd_saved)))
     app.add_handler(CommandHandler("favorito", groups.cmd_favorite))  # funciona no grupo e no privado
+    app.add_handler(CommandHandler("baixar", cmd_download_group))
     app.add_handler(CommandHandler("seguir", only_allowed(need_perm("yt", follows.cmd_follow))))
     app.add_handler(CommandHandler("seguindo", only_allowed(follows.cmd_following)))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))

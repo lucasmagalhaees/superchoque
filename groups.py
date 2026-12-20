@@ -95,7 +95,8 @@ async def on_group_membership(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 def _hello() -> str:
-    return ("👋 Bot liberado aqui! Manda link do X, Shorts, TikTok ou Instagram que eu respondo com o vídeo.\n"
+    return ("👋 Bot liberado aqui! Pra baixar um vídeo do X, Shorts, TikTok ou Instagram: me marca junto com o "
+            "link (ou respondendo a mensagem do link), ou usa /baixar <link>.\n"
             "⭐ Quer esse grupo como favorito? Manda /favorito aqui.")
 
 
@@ -122,13 +123,41 @@ async def admin_group_button(q, context, data: str) -> None:
         await q.edit_message_text(f"👋 Saí do grupo “{title}”.")
 
 
+# Modo de cada grupo:
+#   "mention" (padrão) — só responde quando chamado: @bot na mensagem (ou respondendo a um link) ou /baixar.
+#                        Seguro quando já tem OUTRO bot de download no grupo (não briga com ele).
+#   "all"              — responde todo link que aparecer.
+MODES = {"mention": "🙋 Só quando chamado", "all": "🔗 Todo link"}
+
+
+def group_mode(chat_id: int) -> str:
+    return _groups().get(str(chat_id), {}).get("mode", "mention")
+
+
+def toggle_mode(chat_id: int) -> str:
+    g = _groups().setdefault(str(chat_id), {})
+    g["mode"] = "all" if group_mode(chat_id) == "mention" else "mention"
+    _save()
+    return g["mode"]
+
+
 def groups_page() -> tuple[str, InlineKeyboardMarkup]:
     gs = _groups()
-    rows = [[_btn(("✅ " if g.get("approved") else "⏳ ") + g.get("title", k)[:40], "noop"),
-             _btn("👋 Sair", f"gx:{k}")] + ([] if g.get("approved") else [_btn("✅", f"ga:{k}")])
-            for k, g in gs.items()]
+    rows = []
+    for k, g in gs.items():
+        row = [_btn(("✅ " if g.get("approved") else "⏳ ") + g.get("title", k)[:28], "noop")]
+        if g.get("approved"):
+            row.append(_btn(MODES[g.get("mode", "mention")], f"gm:{k}"))
+        else:
+            row.append(_btn("✅", f"ga:{k}"))
+        row.append(_btn("👋", f"gx:{k}"))
+        rows.append(row)
     rows.append([_btn("⬅️ Painel", "home")])
-    text = ("👥 Grupos\n\nEm grupo liberado, todo link vira vídeo.\n"
+    text = ("👥 Grupos\n\n"
+            "🙋 Só quando chamado (padrão): responde quando alguém marca o bot (na mensagem com o link ou "
+            "respondendo a ela) ou usa /baixar. Não briga com outro bot de download no grupo.\n"
+            "🔗 Todo link: responde qualquer link. Use só se não tiver outro bot fazendo isso.\n"
+            "Toca no modo pra trocar.\n\n"
             "O bot só enxerga as mensagens com a privacidade desligada (@BotFather → /setprivacy → Disable) "
             "ou sendo admin do grupo." + ("" if gs else "\n\nNenhum grupo ainda: me adiciona num grupo."))
     return text, InlineKeyboardMarkup(rows)

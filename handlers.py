@@ -134,20 +134,50 @@ def caption_for(uid: int, post: dict | None, fallback: str | None = None) -> str
     return make_caption(post) if post else fallback
 
 
-async def handle_group(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Grupo liberado: todo link vira vídeo respondendo a mensagem."""
-    chat = update.effective_chat
-    if not groups.group_approved(chat.id) or not update.message:
-        return
-    links = find_links(update.message.text or update.message.caption or "")[:2]
-    if not links or not groups.group_cooldown_ok(chat.id):
+def _mentions_me(msg, bot_username: str) -> bool:
+    if not bot_username:
+        return False
+    text = (msg.text or msg.caption or "").lower()
+    return f"@{bot_username.lower()}" in text
+
+
+async def handle_group(update: Update, context: ContextTypes.DEFAULT_TYPE, forced: bool = False) -> None:
+    """Grupo liberado. Modo "mention" (padrão): só age quando chamado. Modo "all": todo link.
+    Nunca responde mensagem de outro bot nem mídia (evita briga/loop com outro bot de download)."""
+    chat, msg = update.effective_chat, update.message
+    if not msg or not groups.group_approved(chat.id):
         return
     user = update.effective_user
+    if (user and user.is_bot) or msg.via_bot or msg.video or msg.animation or msg.document or msg.photo:
+        return
+    called = forced or _mentions_me(msg, context.bot.username)
+    if groups.group_mode(chat.id) == "mention" and not called:
+        return
+    links = find_links(msg.text or msg.caption or "")
+    reply_to = msg.message_id
+    if not links and called and msg.reply_to_message:  # "@bot" respondendo a mensagem que tem o link
+        src = msg.reply_to_message
+        links = find_links(src.text or src.caption or "")
+        reply_to = src.message_id
+    links = links[:2]
+    if not links:
+        if called:
+            await msg.reply_text("Manda o link junto (ou me marca respondendo a mensagem que tem o link).")
+        return
+    if not groups.group_cooldown_ok(chat.id):
+        return
     for source, url in links:
         await jobq.run("video", context.bot, {
             "chat_id": chat.id, "user_id": user.id if user else chat.id, "url": url, "source": source,
-            "quality": DEFAULT_QUALITY, "reply_to": update.message.message_id, "status_id": None,
-            "group": True})
+            "quality": DEFAULT_QUALITY, "reply_to": reply_to, "status_id": None, "group": True})
+
+
+async def cmd_download_group(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/baixar <link> no grupo (ou respondendo a mensagem com o link)."""
+    if update.effective_chat.type in ("group", "supergroup"):
+        await handle_group(update, context, forced=True)
+    else:
+        await update.message.reply_text("No privado é só mandar o link 😉")
 
 
 async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
