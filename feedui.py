@@ -7,12 +7,13 @@ from telegram.ext import ContextTypes
 
 import jobq
 import podcast
+from config import ADMIN_ID
 from users import can, is_allowed
 
 log = logging.getLogger("x-video-bot.feedui")
 
 PAGE_SIZE = 8
-USER_PREFIXES = ("myopt", "noop_user", "ep:", "epl:", "mq:", "mql")
+USER_PREFIXES = ("myopt", "noop_user", "ep:", "epl:", "mq:", "mql", "mfz")
 
 
 def _btn(text: str, data: str) -> InlineKeyboardButton:
@@ -57,7 +58,12 @@ def feed_page(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     if pend:
         rows.append([_btn(f"⚙️ Otimizar {pend} episódio(s) pesado(s)", "myopt")])
     import feedmodels
-    if feedmodels.models() and uid != feedmodels.ADMIN_ID:
+    if uid == feedmodels.ADMIN_ID:
+        if total:
+            rows.append([_btn("🧊 Congelar como modelo (pra outros clonarem)", "mfz")])
+        if feedmodels.models():
+            rows.append([_btn(f"🧊 Ver modelos ({len(feedmodels.models())})", "mt")])
+    elif feedmodels.models():
         rows.append([_btn("📚 Clonar um feed pronto", "mql")])
     lines.append("\n/feednovo troca o link · /feedlimpar apaga tudo")
     return "\n".join(lines), InlineKeyboardMarkup(rows)
@@ -140,6 +146,22 @@ async def on_rename_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     return True
 
 
+async def on_freeze_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Admin tocou em 🧊 Congelar: o texto seguinte é o nome do modelo. True = tratou."""
+    if context.user_data is None or not context.user_data.pop("freeze_name", None):
+        return False
+    import feedmodels
+    name = (update.message.text or "").strip()
+    if not name or name.lower() in ("cancelar", "/cancelar"):
+        await update.message.reply_text("Congelar cancelado.")
+        return True
+    m = feedmodels.get(feedmodels.freeze(name))
+    await update.message.reply_text(
+        f"🧊 Congelado: {feedmodels.describe(m)}{' · ⭐ padrão' if m['default'] else ''}\n"
+        "Os usuários pedem com /clonar (ou 📚 no /feed deles) e você aprova.")
+    return True
+
+
 async def on_user_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     uid = update.effective_user.id
@@ -151,6 +173,11 @@ async def on_user_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await q.answer("Sem permissão.", show_alert=True)
         return
 
+    if data == "mfz" and uid == ADMIN_ID:  # 🧊 congelar: o próximo texto vira o nome
+        context.user_data["freeze_name"] = True
+        await q.answer()
+        await q.message.reply_text("🧊 Qual o nome desse modelo? Manda o nome aqui (ou “cancelar”).")
+        return
     if data.startswith(("mq:", "mql")):
         import feedmodels
         await feedmodels.on_user_button(update, context)
