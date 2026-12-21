@@ -193,6 +193,8 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await request_access(update, context)
         return
     remember_name(update.effective_user)
+    if await feedui.on_freeze_text(update, context):
+        return
     if await feedui.on_rename_text(update, context):
         return
     if await feedui.on_ask_text(update, context):
