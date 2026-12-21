@@ -12,7 +12,7 @@ from users import can, is_allowed
 log = logging.getLogger("x-video-bot.feedui")
 
 PAGE_SIZE = 8
-USER_PREFIXES = ("myopt", "noop_user", "ep:", "epl:")
+USER_PREFIXES = ("myopt", "noop_user", "ep:", "epl:", "mq:", "mql")
 
 
 def _btn(text: str, data: str) -> InlineKeyboardButton:
@@ -56,6 +56,9 @@ def feed_page(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     pend = podcast.pending_optimize(uid)
     if pend:
         rows.append([_btn(f"⚙️ Otimizar {pend} episódio(s) pesado(s)", "myopt")])
+    import feedmodels
+    if feedmodels.models() and uid != feedmodels.ADMIN_ID:
+        rows.append([_btn("📚 Clonar um feed pronto", "mql")])
     lines.append("\n/feednovo troca o link · /feedlimpar apaga tudo")
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
@@ -146,6 +149,11 @@ async def on_user_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
     if not (is_allowed(uid) and can(uid, "audio")):
         await q.answer("Sem permissão.", show_alert=True)
+        return
+
+    if data.startswith(("mq:", "mql")):
+        import feedmodels
+        await feedmodels.on_user_button(update, context)
         return
 
     if data == "myopt":

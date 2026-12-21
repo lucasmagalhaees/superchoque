@@ -165,6 +165,8 @@ def _feeds_list() -> tuple[str, InlineKeyboardMarkup]:
         prazo = "∞" if ttl <= 0 else f"{ttl:g}d"
         lock = " 🔒" if podcast.single_device(uid) else ""
         rows.append([_btn(f"🎧 {names.get(uid, uid)} · {info['count']} ep · {prazo}{lock}", f"fu:{uid}")])
+    import feedmodels
+    rows.append([_btn(f"🧊 Modelos de feed ({len(feedmodels.models())})", "mt")])
     cut = podcast.part_minutes()
     rows.append([_btn(("● " if cut == m else "") + label, f"fc:{m}") for m, label in podcast.CUT_OPTIONS])
     rows.append([_btn("⬅️ Painel", "home")])
@@ -392,6 +394,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await q.edit_message_reply_markup(None)
         except Exception:
             pass
+        return
+
+    if data.startswith(("mca:", "mcr:", "mt")):  # 🧊 modelos de feed
+        import feedmodels
+        await feedmodels.on_admin_button(q, context, data)
         return
 
     # páginas simples
