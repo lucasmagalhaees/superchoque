@@ -8,6 +8,7 @@ from telegram.ext import (
     MessageHandler, filters,
 )
 
+import feedmodels
 import feedui
 import backup
 import breaker
@@ -72,12 +73,14 @@ async def post_init(app) -> None:
         BotCommand("seguir", "Seguir canal do YouTube (Shorts novos chegam sozinhos)"),
         BotCommand("seguindo", "Canais que você segue"),
         BotCommand("cota", "Quanto você já usou"),
+        BotCommand("clonar", "📚 Clonar um feed de podcast pronto"),
         BotCommand("ajuda", "Comandos e dicas"),
     ]
     admin_cmds = user_cmds + [
         BotCommand("admin", "👑 Painel do admin"),
         BotCommand("usuarios", "👥 Usuários e permissões"),
         BotCommand("feeds", "🎧 Feeds de todo mundo"),
+        BotCommand("congelar", "🧊 Congelar meu feed como modelo (/congelar Nome)"),
         BotCommand("stats", "📊 Métricas de uso"),
         BotCommand("custos", "💰 Custos do Fly"),
         BotCommand("sistema", "🖥️ CPU, RAM e disco"),
@@ -142,6 +145,8 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(on_media_button, pattern=r"^(q|va|vf|uq|uc|uf|fg|gf|st|sv|rs|sr|sp|un):"))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(CommandHandler("feed", only_allowed(need_perm("audio", feedui.cmd_feed))))
+    app.add_handler(CommandHandler("clonar", only_allowed(need_perm("audio", feedmodels.cmd_clone))))
+    app.add_handler(CommandHandler("congelar", feedmodels.cmd_freeze))
     app.add_handler(CommandHandler("feedlimpar", only_allowed(need_perm("audio", podcast.cmd_feed_clear))))
     app.add_handler(CommandHandler("feednovo", only_allowed(need_perm("audio", podcast.cmd_feed_new))))
     # áudio antes do handler de texto/legenda, senão áudio com legenda cai no "não achei link"
