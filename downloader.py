@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -295,6 +296,31 @@ def duration(path: Path) -> float:
         capture_output=True, text=True, check=True,
     )
     return float(out.stdout.strip() or 0)
+
+
+SPLIT_MIN_SECONDS = float(os.environ.get("SPLIT_MIN_MINUTES", "15")) * 60  # vídeo longo: divide em vez de recomprimir
+
+
+def split_video(path: Path, max_bytes: int = MAX_BYTES) -> list[Path]:
+    """Divide o vídeo em partes < max_bytes SEM recomprimir (cópia direta: segundos, qualidade original).
+    Corta nos keyframes, então as partes variam um pouco; se alguma passar, divide em mais partes."""
+    import math
+    size, dur = path.stat().st_size, duration(path)
+    n = max(2, math.ceil(size / (max_bytes * 0.85)))
+    for _ in range(4):
+        outdir = path.with_name(path.stem + f"_parts{n}")
+        outdir.mkdir(exist_ok=True)
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-i", str(path), "-map", "0", "-c", "copy", "-f", "segment",
+             "-segment_time", f"{dur / n:.2f}", "-reset_timestamps", "1",
+             "-segment_format_options", "movflags=+faststart", str(outdir / "p%03d.mp4")],
+            check=True, capture_output=True)
+        parts = sorted(outdir.glob("p*.mp4"))
+        if parts and all(p.stat().st_size <= max_bytes for p in parts):
+            return parts
+        shutil.rmtree(outdir, ignore_errors=True)
+        n += max(1, n // 2)
+    raise RuntimeError("não consegui dividir em partes pequenas o bastante")
 
 
 def shrink(path: Path) -> Path:
