@@ -18,11 +18,11 @@ import jobq
 import stats
 import tools
 from admin import _btn, _kb, alert_spam, post_to_channel, request_access
-from config import ADMIN_ID, MAX_BYTES
+from config import ADMIN_ID, LOCAL_API, MAX_BYTES
 from downloader import (
     COOKIE_ENV, COOKIES, DEFAULT_QUALITY, QUALITIES, SHRINK_SEM, cache_drop, cache_get, cache_key, cache_put, download,
     SPLIT_MIN_SECONDS, duration, find_links, link_get, link_id, make_caption, make_thumb, shrink,
-    split_video, video_meta,
+    DiskFull, split_video, video_meta,
 )
 from users import (
     PERM_KINDS, PREFS, SETTINGS, _save, public_name, can, get_pref, is_allowed, quota_block, quota_text,
@@ -314,6 +314,9 @@ async def _job_video(bot, p: dict, resumed: bool) -> None:
                     await post_to_channel(bot, m.chat_id, m.message_id)
                 except Exception:
                     log.exception("falha no disparo automático")
+    except DiskFull as e:
+        log.warning("sem disco pra %s: %s", url, e)
+        await edit(f"💾 Vídeo grande demais pro espaço livre agora ({e}). Tenta de novo mais tarde.")
     except yt_dlp.utils.DownloadError as e:
         log.warning("falha no download %s: %s", url, e)
         stats.record_error(user_id)
@@ -376,12 +379,18 @@ async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, qualit
         user_caption = caption_for(user_id, post)  # a que vai agora, conforme o ajuste
         msgs = []
         expanded = []
+        if post.get("parts"):  # já veio fatiado (vídeo enorme do X, direto do link)
+            expanded = [(f, f"{i}/{len(files)}") for i, f in enumerate(files, 1)]
+            files = []
         for f in files:
             # vídeo longo e grande: divide em partes sem recomprimir (segundos, qualidade original)
             # em vez de recomprimir por horas e perder qualidade
             if f.stat().st_size > MAX_BYTES and await asyncio.to_thread(duration, f) >= SPLIT_MIN_SECONDS:
+                free = shutil.disk_usage(f.parent).free
+                if free < f.stat().st_size * 1.1:
+                    raise DiskFull(f"precisa de {f.stat().st_size / 2**30:.1f} GB livres, tem {free / 2**30:.1f}")
                 if edit:
-                    await edit("✂️ Vídeo longo, dividindo em partes (sem perder qualidade)…")
+                    await edit("✂️ Vídeo longo, fatiando em episódios de ~30 min (sem perder qualidade)…")
                 parts = await asyncio.to_thread(split_video, f)
                 f.unlink(missing_ok=True)  # libera disco
                 expanded += [(p, f"{i}/{len(parts)}") for i, p in enumerate(parts, 1)]
@@ -404,17 +413,24 @@ async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, qualit
             thumb = await asyncio.to_thread(make_thumb, f)
             cap = user_caption if not msgs else None  # legenda só no primeiro (álbum de vários vídeos)
             if part:
-                cap = f"🎞️ Parte {part}" + (f"\n\n{cap}" if cap else "")
+                cap = f"🎞️ Episódio {part}" + (f"\n\n{cap}" if cap else "")
             if edit and part:
-                await edit(f"📤 Enviando parte {part}…")
-            with f.open("rb") as fh:
-                if thumb:
-                    with thumb.open("rb") as th:
-                        m = await bot.send_video(chat_id, video=fh, thumbnail=th, caption=cap, **meta, **common)
-                else:
-                    m = await bot.send_video(chat_id, video=fh, caption=cap, **meta, **common)
+                await edit(f"📤 Enviando episódio {part}…")
+            if LOCAL_API:
+                # servidor local na mesma máquina: passa o caminho, ele lê o arquivo direto
+                # (mandar os bytes faz ele gravar mais uma cópia inteira no disco do sistema)
+                m = await bot.send_video(chat_id, video=f, thumbnail=thumb, caption=cap, **meta, **common)
+            else:
+                with f.open("rb") as fh:
+                    if thumb:
+                        with thumb.open("rb") as th:
+                            m = await bot.send_video(chat_id, video=fh, thumbnail=th, caption=cap, **meta, **common)
+                    else:
+                        m = await bot.send_video(chat_id, video=fh, caption=cap, **meta, **common)
             msgs.append(m)
             stats.record(user_id, source, size)
+            if part:
+                f.unlink(missing_ok=True)  # já foi: libera o disco antes da próxima parte
         cache_put(key, {"ids": [m.video.file_id for m in msgs if m.video], "caption": caption, "post": post})
         return msgs
     finally:

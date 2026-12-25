@@ -201,23 +201,50 @@ def _x_fallback(url: str, workdir: Path, quality: str, audio_only: bool) -> tupl
         raise RuntimeError("link sem id do post")
     vids, meta = _x_videos_from_apis(m.group(1))
     files = []
+    parts = False
     for i, v in enumerate(vids):
+        if audio_only:
+            # tira o áudio direto do link: não baixa o vídeo inteiro (3h de vídeo = GBs no disco)
+            mp3 = workdir / f"x_{i}.mp3"
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", v["url"], "-vn", "-c:a", "libmp3lame",
+                            "-b:a", "192k", str(mp3)], check=True, capture_output=True)
+            files.append(mp3)
+            break  # áudio: só o primeiro vídeo
+        size = _http_size(v["url"])
+        free = shutil.disk_usage(workdir).free
+        if size and free < size * 1.05:
+            raise DiskFull(f"precisa de {size / 2**30:.1f} GB livres, tem {free / 2**30:.1f}")
+        if size > MAX_BYTES:
+            # vídeo enorme: fatia direto do link em episódios (sem baixar o original inteiro antes)
+            files += _segment(v["url"], workdir / f"x_{i}_parts", size, _probe_url_duration(v["url"]))
+            parts = True
+            continue
         f = workdir / f"x_{i}.mp4"
         _http_download(v["url"], f)
-        if audio_only:
-            mp3 = f.with_suffix(".mp3")
-            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(f), "-vn", "-c:a", "libmp3lame",
-                            "-b:a", "192k", str(mp3)], check=True, capture_output=True)
-            f.unlink(missing_ok=True)
-            f = mp3
         files.append(f)
-        if audio_only:
-            break  # áudio: só o primeiro vídeo
     text = re.sub(r"\s*https://t\.co/\w+\s*$", "", meta.get("text") or "").strip()
     handle = f"@{meta['author']}" if meta.get("author") else ""
     post = {"text": text, "author": handle, "url": url,
             "title": text.split("\n")[0][:80] or f"Vídeo de {handle or 'X'}"}
+    if parts:
+        post["parts"] = True
     return files, post
+
+
+def _http_size(url: str) -> int:
+    import urllib.request
+    try:
+        req = urllib.request.Request(url, headers=_UA, method="HEAD")
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return int(r.headers.get("Content-Length") or 0)
+    except Exception:
+        return 0
+
+
+def _probe_url_duration(url: str) -> float:
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", url],
+                         capture_output=True, text=True, timeout=120)
+    return float(out.stdout.strip() or 0)
 
 
 def _post_info(info: dict, source: str, url: str) -> dict:
@@ -301,26 +328,38 @@ def duration(path: Path) -> float:
 SPLIT_MIN_SECONDS = float(os.environ.get("SPLIT_MIN_MINUTES", "15")) * 60  # vídeo longo: divide em vez de recomprimir
 
 
-def split_video(path: Path, max_bytes: int = MAX_BYTES) -> list[Path]:
-    """Divide o vídeo em partes < max_bytes SEM recomprimir (cópia direta: segundos, qualidade original).
-    Corta nos keyframes, então as partes variam um pouco; se alguma passar, divide em mais partes."""
-    import math
-    size, dur = path.stat().st_size, duration(path)
-    n = max(2, math.ceil(size / (max_bytes * 0.85)))
+class DiskFull(Exception):
+    pass
+
+
+PART_SECONDS = float(os.environ.get("VIDEO_PART_MINUTES", "30")) * 60  # tamanho de cada "episódio"
+
+
+def _segment(src: str, outdir: Path, size: int, dur: float, max_bytes: int = MAX_BYTES) -> list[Path]:
+    """Fatia em episódios de ~30 min (ou menos, se 30 min passar do limite) SEM recomprimir.
+    src pode ser arquivo ou link. Corta nos keyframes; se alguma parte passar, fatia mais fino."""
+    if dur <= 0:
+        raise RuntimeError("não consegui ler a duração do vídeo")
+    seg = min(PART_SECONDS, dur * (max_bytes * 0.85) / max(size, 1)) if size else PART_SECONDS
     for _ in range(4):
-        outdir = path.with_name(path.stem + f"_parts{n}")
-        outdir.mkdir(exist_ok=True)
+        shutil.rmtree(outdir, ignore_errors=True)
+        outdir.mkdir(parents=True)
         subprocess.run(
-            ["ffmpeg", "-v", "error", "-y", "-i", str(path), "-map", "0", "-c", "copy", "-f", "segment",
-             "-segment_time", f"{dur / n:.2f}", "-reset_timestamps", "1",
+            ["ffmpeg", "-v", "error", "-y", "-i", str(src), "-map", "0", "-c", "copy", "-f", "segment",
+             "-segment_time", f"{seg:.2f}", "-reset_timestamps", "1",
              "-segment_format_options", "movflags=+faststart", str(outdir / "p%03d.mp4")],
             check=True, capture_output=True)
         parts = sorted(outdir.glob("p*.mp4"))
         if parts and all(p.stat().st_size <= max_bytes for p in parts):
             return parts
-        shutil.rmtree(outdir, ignore_errors=True)
-        n += max(1, n // 2)
-    raise RuntimeError("não consegui dividir em partes pequenas o bastante")
+        seg *= 0.66
+    shutil.rmtree(outdir, ignore_errors=True)
+    raise RuntimeError("não consegui fatiar em partes pequenas o bastante")
+
+
+def split_video(path: Path, max_bytes: int = MAX_BYTES) -> list[Path]:
+    """Arquivo já baixado: fatia em episódios (ver _segment)."""
+    return _segment(path, path.with_name(path.stem + "_parts"), path.stat().st_size, duration(path), max_bytes)
 
 
 def shrink(path: Path) -> Path:
