@@ -671,6 +671,34 @@ async def http_health(request: web.Request) -> web.Response:
     return web.Response(text="ok")
 
 
+TMP_PREFIXES = ("xvid_", "xaud_", "xfeed_", "pod_", "opt_", "cut_", "conv_", "stt_")
+
+
+def sweep_tmp(max_age_h: float = 6, api_age_h: float = 2) -> int:
+    """Disco do sistema: apaga pastas temporárias esquecidas (de crash/deploy no meio) e os arquivos que
+    o servidor local do Telegram baixa (áudios recebidos) e nunca apaga. Devolve bytes liberados."""
+    now, freed = time.time(), 0
+    tmp = Path(tempfile.gettempdir())
+    for d in tmp.iterdir():
+        if d.is_dir() and d.name.startswith(TMP_PREFIXES) and now - d.stat().st_mtime > max_age_h * 3600:
+            freed += sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
+            shutil.rmtree(d, ignore_errors=True)
+    for base in (Path("/tmp/tgapi"), Path("/tmp/tgapi-tmp")):
+        if not base.exists():
+            continue
+        for f in base.rglob("*"):
+            try:
+                if f.is_file() and f.suffix not in (".binlog", ".db") and "binlog" not in f.name \
+                        and now - f.stat().st_mtime > api_age_h * 3600:
+                    freed += f.stat().st_size
+                    f.unlink()
+            except OSError:
+                pass
+    if freed:
+        log.info("limpeza de temporários: %.0f MB liberados", freed / 2**20)
+    return freed
+
+
 async def _cleanup_loop() -> None:
     n = 0
     while True:
@@ -683,6 +711,10 @@ async def _cleanup_loop() -> None:
             cleanup()
         except Exception:
             log.exception("erro na limpeza")
+        try:
+            sweep_tmp()
+        except Exception:
+            log.exception("erro limpando temporários")
         await asyncio.sleep(3600)
 
 
