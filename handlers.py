@@ -21,7 +21,8 @@ from admin import _btn, _kb, alert_spam, post_to_channel, request_access
 from config import ADMIN_ID, MAX_BYTES
 from downloader import (
     COOKIE_ENV, COOKIES, DEFAULT_QUALITY, QUALITIES, SHRINK_SEM, cache_drop, cache_get, cache_key, cache_put, download,
-    find_links, link_get, link_id, make_caption, make_thumb, shrink, video_meta,
+    SPLIT_MIN_SECONDS, duration, find_links, link_get, link_id, make_caption, make_thumb, shrink,
+    split_video, video_meta,
 )
 from users import (
     PERM_KINDS, PREFS, SETTINGS, _save, public_name, can, get_pref, is_allowed, quota_block, quota_text,
@@ -347,7 +348,7 @@ async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, qualit
     """Manda o(s) vídeo(s) do link pro chat, com o texto do post na legenda. Usa o cache (file_id)
     se já baixou antes; senão baixa, comprime se precisar, manda e guarda no cache."""
     common = dict(supports_streaming=True, reply_to_message_id=reply_to, reply_markup=kb,
-                  disable_notification=silent, read_timeout=300, write_timeout=600)
+                  disable_notification=silent, read_timeout=1800, write_timeout=1800)
     key = cache_key(url, quality)
     cached = cache_get(key)
     if cached:
@@ -374,7 +375,19 @@ async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, qualit
         caption = make_caption(post)            # guardada no cache (completa)
         user_caption = caption_for(user_id, post)  # a que vai agora, conforme o ajuste
         msgs = []
+        expanded = []
         for f in files:
+            # vídeo longo e grande: divide em partes sem recomprimir (segundos, qualidade original)
+            # em vez de recomprimir por horas e perder qualidade
+            if f.stat().st_size > MAX_BYTES and await asyncio.to_thread(duration, f) >= SPLIT_MIN_SECONDS:
+                if edit:
+                    await edit("✂️ Vídeo longo, dividindo em partes (sem perder qualidade)…")
+                parts = await asyncio.to_thread(split_video, f)
+                f.unlink(missing_ok=True)  # libera disco
+                expanded += [(p, f"{i}/{len(parts)}") for i, p in enumerate(parts, 1)]
+            else:
+                expanded.append((f, None))
+        for f, part in expanded:
             if f.stat().st_size > MAX_BYTES:
                 if edit and SHRINK_SEM.locked():
                     await edit("🗜️ Vídeo grande, na fila pra comprimir…")
@@ -390,6 +403,10 @@ async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, qualit
             meta = await asyncio.to_thread(video_meta, f)  # sem isso o Telegram distorce vídeo vertical
             thumb = await asyncio.to_thread(make_thumb, f)
             cap = user_caption if not msgs else None  # legenda só no primeiro (álbum de vários vídeos)
+            if part:
+                cap = f"🎞️ Parte {part}" + (f"\n\n{cap}" if cap else "")
+            if edit and part:
+                await edit(f"📤 Enviando parte {part}…")
             with f.open("rb") as fh:
                 if thumb:
                     with thumb.open("rb") as th:
