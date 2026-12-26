@@ -57,7 +57,7 @@ def test_serie_com_temporadas_no_rss(tmp_path):
     assert eps[-1]["title"] == "T2E1 · O retorno" and eps[-1]["mime"] == "video/mp4"
     xml = podcast._rss(s, podcast._token(s), "@x")
     assert "<itunes:type>serial</itunes:type>" in xml and "<itunes:season>2</itunes:season>" in xml
-    assert "<title>Lost</title>" in xml and 'type="video/mp4"' in xml
+    assert "<title>Lost</title>" in xml and 'type="video/mp4"' in xml and "/thumb/" in xml
 
 
 def test_titulo_do_episodio_tira_marcador_de_parte():

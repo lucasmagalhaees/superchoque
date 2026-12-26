@@ -613,6 +613,8 @@ def _rss(uid: str, token: str, owner: str) -> str:
             f"<pubDate>{pub}</pubDate>"
             f"<enclosure url=\"{escape(url)}\" length=\"{ep['size']}\" type=\"{ep['mime']}\"/>"
             + (f"<itunes:duration>{dur}</itunes:duration>" if dur else "")
+            + (f'<itunes:image href="{PUBLIC_URL}/thumb/{token}/{ep["id"]}.jpg"/>'
+               if ep.get("mime", "").startswith("video") else "")
             + (f"<itunes:season>{ep['season']}</itunes:season><itunes:episode>{ep['episode']}</itunes:episode>"
                "<itunes:episodeType>full</itunes:episodeType>" if series and ep.get("episode") else "")
             + (f"<description>{escape(_summary_text(ep))}</description>"
