@@ -1222,11 +1222,13 @@ def series_title(caption: str | None, name: str | None) -> str:
 FP_POINTS = (0.05, 0.17, 0.3, 0.42, 0.55, 0.68, 0.8, 0.95)
 
 
-def video_fingerprint(path: Path, dur: float) -> list[int] | None:
+def video_fingerprint(path: Path, dur: float, cb=None) -> list[int] | None:
     if not dur:
         return None
     out = []
-    for f in FP_POINTS:
+    for i, f in enumerate(FP_POINTS):
+        if cb:
+            cb(i / len(FP_POINTS))
         r = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{dur * f:.2f}", "-i", str(path), "-frames:v", "1",
                             "-vf", "scale=9:8,format=gray", "-f", "rawvideo", "-"], capture_output=True, timeout=60)
         px = r.stdout
@@ -1262,7 +1264,11 @@ async def dedupe(key, edit=None) -> list[dict]:
     todo = [e for e in eps if "vfp" not in e and e.get("mime", "").startswith("video")]
     for i, e in enumerate(todo):
         if edit:
-            await edit(f"🧹 Analisando {i + 1}/{len(todo)}: {e['title'][:50]}")
+            try:
+                await edit(f"🧹 Procurando duplicados\n{bar(i / len(todo))}\n\nAnalisando {i + 1}/{len(todo)}: "
+                           f"{e['title'][:50]}")
+            except Exception:
+                pass
         e["vfp"] = await asyncio.to_thread(video_fingerprint, MEDIA_DIR / key / e["file"], e.get("duration") or 0)
     removed, keep = [], []
     for e in sorted(eps, key=lambda x: x["ts"]):
@@ -1290,22 +1296,39 @@ def renumber(key) -> None:
             e["episode"] = n
 
 
-async def ingest_video(key: str, src: Path, workdir: Path, title: str, edit, unique: str | None = None) -> str:
-    """Põe um vídeo na série (temporada atual, próximo número). Sem recomprimir: só ajusta pra tocar rápido."""
+async def ingest_video(key: str, src: Path, workdir: Path, title: str, edit, unique: str | None = None,
+                       prog=None) -> str:
+    """Põe um vídeo na série (temporada atual, próximo número). Sem recomprimir: só ajusta pra tocar rápido.
+    prog(etapa, fração): barrinha de progresso (senão, edit(texto) a cada etapa)."""
+    from progress import copy_with_progress, ffmpeg_run
     key = str(key)
+
+    async def step(stage, frac=None):
+        if prog:
+            prog(stage, frac)
+        else:
+            await edit(stage)
+    await step("🔎 Conferindo se é repetido…")
     sha = await asyncio.to_thread(_sha256, src)
     dup = _find_dup(key, "sha", sha)
     if dup:
         return _dup_msg(dup)
-    await edit("📺 Ajustando o vídeo pra tocar rápido no navegador…")
+    st = "📺 Ajustando o vídeo pra tocar rápido no navegador…"
+    await step(st, 0.0)
     out = workdir / "fast.mp4"
-    proc = await asyncio.to_thread(subprocess.run, ["ffmpeg", "-v", "error", "-y", "-i", str(src), "-map", "0",
-                                   "-c", "copy", "-movflags", "+faststart", str(out)], capture_output=True)
-    if proc.returncode != 0 or not out.exists():
+    dur = await asyncio.to_thread(probe_duration, src)
+    try:
+        await asyncio.to_thread(ffmpeg_run, ["ffmpeg", "-v", "error", "-y", "-i", str(src), "-map", "0", "-c", "copy",
+                                             "-movflags", "+faststart", str(out)], dur,
+                                (lambda f: prog(st, f)) if prog else None)
+    except subprocess.CalledProcessError:
         out = src  # formato estranho: vai como veio
+    if not out.exists():
+        out = src
     dur = await asyncio.to_thread(probe_duration, out)
-    await edit("🧹 Conferindo se já não tá na série…")
-    vfp = await asyncio.to_thread(video_fingerprint, out, dur)
+    st = "🧹 Conferindo se esse vídeo já não tá na série…"
+    await step(st, 0.0)
+    vfp = await asyncio.to_thread(video_fingerprint, out, dur, (lambda f: prog(st, f)) if prog else None)
     twin = find_same(key, {"vfp": vfp, "duration": dur})
     if twin:  # mesmo vídeo com outro arquivo (outra qualidade/baixado de novo)
         return f"♻️ Esse vídeo já tá na série: “{twin['title'][:80]}”. Não adicionei de novo."
@@ -1314,8 +1337,12 @@ async def ingest_video(key: str, src: Path, workdir: Path, title: str, edit, uni
     ep_id = uuid.uuid4().hex[:12]
     dest = MEDIA_DIR / key / f"{ep_id}.mp4"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    await edit("💾 Guardando no volume…")
-    await asyncio.to_thread(shutil.move, str(out), dest)
+    st = "💾 Guardando no volume…"
+    await step(st, 0.0)
+    try:
+        os.rename(out, dest)  # mesmo disco: instantâneo
+    except OSError:
+        await asyncio.to_thread(copy_with_progress, str(out), str(dest), (lambda f: prog(st, f)) if prog else None)
     title = title or f"Episódio {n}"
     eps = _state["episodes"].setdefault(key, [])
     eps.append({"id": ep_id, "title": f"T{s}E{n} · {title}"[:200], "file": dest.name, "mime": "video/mp4",
@@ -1346,16 +1373,22 @@ async def _job_series_tg(bot, p: dict, resumed: bool) -> None:
         await edit("❌ Não consegui pôr esse vídeo na série.")
 
 
-async def _series_add(bot, key: str, item: dict, edit) -> str:
+async def _series_add(bot, key: str, item: dict, edit, header: str = "") -> str:
     """item: file_id, unique, size, title. Pega o arquivo do Telegram e vira episódio."""
+    from progress import Progress
     workdir = Path(tempfile.mkdtemp(prefix="pod_"))
     src = workdir / "original.mp4"
+    title = (item.get("title") or "")[:70]
+    pr = Progress(edit, title=(header + (f"🎬 {title}" if title else "")).strip())
+    await pr.__aenter__()
     try:
         free = shutil.disk_usage(MEDIA_DIR if MEDIA_DIR.exists() else DATA_DIR).free
         if item.get("size") and free < item["size"] * 1.2:
             return (f"💾 Sem espaço no volume pra esse episódio ({item['size'] / 2**30:.1f} GB). "
                     "Apaga episódios antigos ou aumenta o volume.")
-        await edit("⏬ Pegando o vídeo…")
+        mb = f" ({item['size'] / 2**20:.0f} MB)" if item.get("size") else ""
+        pr.set(f"⏬ Pegando o vídeo do Telegram{mb}…", None)
+        await pr.flush()
         tg_file = await bot.get_file(item["file_id"], read_timeout=1800)
         if LOCAL_API and tg_file.file_path and Path(tg_file.file_path).is_absolute():
             shutil.move(tg_file.file_path, src)  # o servidor local já tem o arquivo: só move
@@ -1364,8 +1397,10 @@ async def _series_add(bot, key: str, item: dict, edit) -> str:
         mins = series_min_minutes(key)
         if item.get("dur") is None and mins and probe_duration(src) < mins * 60:
             return None  # veio do histórico (sem duração conhecida) e é curto demais
-        return await ingest_video(key, src, workdir, item.get("title") or "", edit, unique=item.get("unique"))
+        return await ingest_video(key, src, workdir, item.get("title") or "", edit, unique=item.get("unique"),
+                                  prog=pr.set)
     finally:
+        await pr.__aexit__(None, None, None)
         shutil.rmtree(workdir, ignore_errors=True)
 
 
@@ -1376,16 +1411,17 @@ async def _job_series_batch(bot, p: dict, resumed: bool) -> None:
 
     async def edit(text, **kw):
         try:
-            await bot.edit_message_text(f"📺 Adicionando {p['done'] + 1}/{len(items)} em “{feed_name(p['key'])}”\n"
-                                        f"{text}", chat_id=p["chat_id"], message_id=p["status_id"])
+            await bot.edit_message_text(text, chat_id=p["chat_id"], message_id=p["status_id"])
         except Exception:
             pass
     for item in items[done:]:
         if _find_dup(p["key"], "src", item.get("unique")):
             skipped += 1
         else:
+            header = (f"📺 “{feed_name(p['key'])}”: vídeo {p['done'] + 1} de {len(items)}\n"
+                      f"Total: {bar(p['done'] / len(items))}\n\n")
             try:
-                if await _series_add(bot, p["key"], item, edit) is None:
+                if await _series_add(bot, p["key"], item, edit, header) is None:
                     skipped += 1
             except Exception:
                 log.exception("falha num vídeo do lote da série")

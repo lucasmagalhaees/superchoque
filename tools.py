@@ -66,12 +66,12 @@ def fmt_time(s: float) -> str:
 
 # ---------------------------------------------------------------- ffmpeg
 
-def cut_video(src: Path, out: Path, start: float, end: float) -> Path:
-    subprocess.run(
+def cut_video(src: Path, out: Path, start: float, end: float, cb=None) -> Path:
+    from progress import ffmpeg_run
+    ffmpeg_run(
         ["ffmpeg", "-v", "error", "-y", "-ss", f"{start:.3f}", "-i", str(src), "-t", f"{end - start:.3f}",
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "128k",
-         "-movflags", "+faststart", str(out)],
-        check=True, capture_output=True)
+         "-movflags", "+faststart", str(out)], end - start, cb)
     return out
 
 
@@ -151,7 +151,12 @@ async def _job_cut(bot, p: dict, resumed: bool) -> None:
         if dur and p["start"] >= dur:
             await edit(f"✂️ O vídeo só tem {fmt_time(dur)}.")
             return
-        out = await asyncio.to_thread(cut_video, src, workdir / "corte.mp4", p["start"], min(p["end"], dur or p["end"]))
+        from progress import Progress
+        async with Progress(edit) as pr:
+            st = f"✂️ Cortando {fmt_time(p['start'])}–{fmt_time(min(p['end'], dur or p['end']))}…"
+            pr.set(st, 0.0)
+            out = await asyncio.to_thread(cut_video, src, workdir / "corte.mp4", p["start"],
+                                          min(p["end"], dur or p["end"]), pr.cb(st))
         if out.stat().st_size > MAX_BYTES:
             await edit("✂️ O corte ficou grande demais pro Telegram. Tenta um trecho menor.")
             return

@@ -133,7 +133,7 @@ class FakeBot:
 
 
 def _fake_download(tmp_video: Path):
-    def fake(url, workdir, source, quality="1080", audio_only=False):
+    def fake(url, workdir, source, quality="1080", audio_only=False, progress=None):
         ext = ".mp3" if audio_only else ".mp4"
         f = Path(workdir) / f"v{ext}"
         f.write_bytes(tmp_video.read_bytes() if not audio_only else b"ID3")

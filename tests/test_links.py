@@ -75,7 +75,7 @@ def test_plano_b_do_x_quando_yt_dlp_falha(monkeypatch, tmp_path):
                           "author": {"screen_name": "ms4nt1cz"},
                           "media": {"videos": [{"url": "https://video.twimg.com/a.mp4", "height": 1280}]}}}
     monkeypatch.setattr(downloader, "_http_json", fake_json)
-    monkeypatch.setattr(downloader, "_http_download", lambda u, dest: dest.write_bytes(b"mp4"))
+    monkeypatch.setattr(downloader, "_http_download", lambda u, dest, cb=None: dest.write_bytes(b"mp4"))
     url = "https://x.com/ms4nt1cz/status/2134064527125750196/video/1"
     files, post = downloader.download(url, tmp_path, "x", "1080")
     assert [f.name for f in files] == ["x_0.mp4"]
@@ -104,7 +104,7 @@ def test_x_usa_api_antes_do_yt_dlp(monkeypatch, tmp_path):
     monkeypatch.setattr(downloader.yt_dlp, "YoutubeDL", NaoChama)
     monkeypatch.setattr(downloader, "_http_json", lambda u: {"tweet": {
         "text": "t", "author": {"screen_name": "a"}, "media": {"videos": [{"url": "https://v/x.mp4"}]}}})
-    monkeypatch.setattr(downloader, "_http_download", lambda u, dest: dest.write_bytes(b"1"))
+    monkeypatch.setattr(downloader, "_http_download", lambda u, dest, cb=None: dest.write_bytes(b"1"))
     files, post = downloader.download("https://x.com/a/status/1", tmp_path, "x")
     assert files and post["author"] == "@a"
 

@@ -99,8 +99,10 @@ def _video_format(source: str, quality: str) -> str:
 
 
 def download(url: str, workdir: Path, source: str, quality: str = DEFAULT_QUALITY,
-             audio_only: bool = False) -> tuple[list[Path], dict]:
-    """Baixa o vídeo (ou só o áudio, em MP3). Devolve (arquivos, info do post)."""
+             audio_only: bool = False, progress=None) -> tuple[list[Path], dict]:
+    """Baixa o vídeo (ou só o áudio, em MP3). Devolve (arquivos, info do post).
+    progress(etapa, fração) é chamado no caminho (de outra thread)."""
+    prog = progress or (lambda *a: None)
     opts = {
         "outtmpl": str(workdir / "%(id)s_%(autonumber)s.%(ext)s"),
         "format": _video_format(source, quality),
@@ -123,12 +125,21 @@ def download(url: str, workdir: Path, source: str, quality: str = DEFAULT_QUALIT
         opts.pop("postprocessor_args")
     if COOKIES[source]:
         opts["cookiefile"] = str(COOKIES[source])
+
+    def hook(d):
+        if d.get("status") == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate")
+            if total:
+                prog("⏬ Baixando…", d.get("downloaded_bytes", 0) / total)
+        elif d.get("status") == "finished":
+            prog("🔧 Juntando vídeo e áudio…" if not audio_only else "🎵 Convertendo pra MP3…", None)
+    opts["progress_hooks"] = [hook]
     exts = {".mp3"} if audio_only else {".mp4", ".mov", ".webm", ".mkv"}
     t0 = time.monotonic()
     if source == "x" and X_API_FIRST:
         # X: a API do fxtwitter responde em ~1 s e já dá o MP4 direto; o yt-dlp vira o plano B
         try:
-            files, post = _x_fallback(url, workdir, quality, audio_only)
+            files, post = _x_fallback(url, workdir, quality, audio_only, prog)
             log.info("X via API em %.1fs: %s", time.monotonic() - t0, url)
             return files, post
         except Exception as e:
@@ -165,11 +176,19 @@ def _http_json(url: str) -> dict:
         return json.loads(r.read().decode())
 
 
-def _http_download(url: str, dest: Path) -> None:
-    import shutil as _sh
+def _http_download(url: str, dest: Path, cb=None) -> None:
     import urllib.request
     with urllib.request.urlopen(urllib.request.Request(url, headers=_UA), timeout=60) as r, dest.open("wb") as f:
-        _sh.copyfileobj(r, f, 1 << 20)
+        total = int(r.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            b = r.read(1 << 20)
+            if not b:
+                break
+            f.write(b)
+            done += len(b)
+            if cb and total:
+                cb(done / total)
 
 
 def _x_videos_from_apis(status_id: str) -> tuple[list[dict], dict]:
@@ -177,7 +196,7 @@ def _x_videos_from_apis(status_id: str) -> tuple[list[dict], dict]:
     errors = []
     try:
         t = _http_json(f"https://api.fxtwitter.com/status/{status_id}").get("tweet") or {}
-        vids = [{"url": v["url"], "height": v.get("height") or 0}
+        vids = [{"url": v["url"], "height": v.get("height") or 0, "duration": float(v.get("duration") or 0)}
                 for v in (t.get("media") or {}).get("videos", []) if v.get("url")]
         if vids:
             author = (t.get("author") or {}).get("screen_name", "")
@@ -210,7 +229,9 @@ def x_meta(url: str) -> dict:
             "ts": t.get("created_timestamp") or 0}
 
 
-def _x_fallback(url: str, workdir: Path, quality: str, audio_only: bool) -> tuple[list[Path], dict]:
+def _x_fallback(url: str, workdir: Path, quality: str, audio_only: bool, prog=None) -> tuple[list[Path], dict]:
+    prog = prog or (lambda *a: None)
+    from progress import ffmpeg_run
     m = re.search(r"/status/(\d+)", url)
     if not m:
         raise RuntimeError("link sem id do post")
@@ -221,8 +242,9 @@ def _x_fallback(url: str, workdir: Path, quality: str, audio_only: bool) -> tupl
         if audio_only:
             # tira o áudio direto do link: não baixa o vídeo inteiro (3h de vídeo = GBs no disco)
             mp3 = workdir / f"x_{i}.mp3"
-            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", v["url"], "-vn", "-c:a", "libmp3lame",
-                            "-b:a", "192k", str(mp3)], check=True, capture_output=True)
+            ffmpeg_run(["ffmpeg", "-v", "error", "-y", "-i", v["url"], "-vn", "-c:a", "libmp3lame",
+                        "-b:a", "192k", str(mp3)], v.get("duration") or 0,
+                       lambda f: prog("🎵 Tirando o áudio direto do link…", f))
             files.append(mp3)
             break  # áudio: só o primeiro vídeo
         size = _http_size(v["url"])
@@ -231,11 +253,14 @@ def _x_fallback(url: str, workdir: Path, quality: str, audio_only: bool) -> tupl
             raise DiskFull(f"precisa de {size / 2**30:.1f} GB livres, tem {free / 2**30:.1f}")
         if size > MAX_BYTES:
             # vídeo enorme: fatia direto do link em episódios (sem baixar o original inteiro antes)
-            files += _segment(v["url"], workdir / f"x_{i}_parts", size, _probe_url_duration(v["url"]))
+            prog("✂️ Fatiando em episódios direto do link…", 0.0)
+            files += _segment(v["url"], workdir / f"x_{i}_parts", size, _probe_url_duration(v["url"]),
+                              cb=lambda f: prog("✂️ Fatiando em episódios direto do link…", f))
             parts = True
             continue
         f = workdir / f"x_{i}.mp4"
-        _http_download(v["url"], f)
+        label = "⏬ Baixando…" if len(vids) == 1 else f"⏬ Baixando vídeo {i + 1}/{len(vids)}…"
+        _http_download(v["url"], f, lambda fr, label=label: prog(label, fr))
         files.append(f)
     text = re.sub(r"\s*https://t\.co/\w+\s*$", "", meta.get("text") or "").strip()
     handle = f"@{meta['author']}" if meta.get("author") else ""
@@ -350,7 +375,7 @@ class DiskFull(Exception):
 PART_SECONDS = float(os.environ.get("VIDEO_PART_MINUTES", "30")) * 60  # tamanho de cada "episódio"
 
 
-def _segment(src: str, outdir: Path, size: int, dur: float, max_bytes: int = MAX_BYTES) -> list[Path]:
+def _segment(src: str, outdir: Path, size: int, dur: float, max_bytes: int = MAX_BYTES, cb=None) -> list[Path]:
     """Fatia em episódios de ~30 min (ou menos, se 30 min passar do limite) SEM recomprimir.
     src pode ser arquivo ou link. Corta nos keyframes; se alguma parte passar, fatia mais fino."""
     if dur <= 0:
@@ -359,11 +384,11 @@ def _segment(src: str, outdir: Path, size: int, dur: float, max_bytes: int = MAX
     for _ in range(4):
         shutil.rmtree(outdir, ignore_errors=True)
         outdir.mkdir(parents=True)
-        subprocess.run(
+        from progress import ffmpeg_run
+        ffmpeg_run(
             ["ffmpeg", "-v", "error", "-y", "-i", str(src), "-map", "0", "-c", "copy", "-f", "segment",
              "-segment_time", f"{seg:.2f}", "-reset_timestamps", "1",
-             "-segment_format_options", "movflags=+faststart", str(outdir / "p%03d.mp4")],
-            check=True, capture_output=True)
+             "-segment_format_options", "movflags=+faststart", str(outdir / "p%03d.mp4")], dur, cb)
         parts = sorted(outdir.glob("p*.mp4"))
         if parts and all(p.stat().st_size <= max_bytes for p in parts):
             return parts
@@ -372,12 +397,12 @@ def _segment(src: str, outdir: Path, size: int, dur: float, max_bytes: int = MAX
     raise RuntimeError("não consegui fatiar em partes pequenas o bastante")
 
 
-def split_video(path: Path, max_bytes: int = MAX_BYTES) -> list[Path]:
+def split_video(path: Path, max_bytes: int = MAX_BYTES, cb=None) -> list[Path]:
     """Arquivo já baixado: fatia em episódios (ver _segment)."""
-    return _segment(path, path.with_name(path.stem + "_parts"), path.stat().st_size, duration(path), max_bytes)
+    return _segment(path, path.with_name(path.stem + "_parts"), path.stat().st_size, duration(path), max_bytes, cb)
 
 
-def shrink(path: Path) -> Path:
+def shrink(path: Path, cb=None) -> Path:
     """Recomprime pra caber em ~48 MB (2 passes de bitrate alvo)."""
     dur = duration(path)
     if dur <= 0:
@@ -389,10 +414,11 @@ def shrink(path: Path) -> Path:
     base = ["ffmpeg", "-y", "-i", str(path), "-c:v", "libx264", "-preset", "veryfast",
             "-b:v", f"{video_kbit}k", "-vf", "scale='min(1280,iw)':-2"]
     passlog = str(path.with_name("ffpass"))
-    subprocess.run(base + ["-pass", "1", "-passlogfile", passlog, "-an", "-f", "mp4", os.devnull],
-                   check=True, capture_output=True)
-    subprocess.run(base + ["-pass", "2", "-passlogfile", passlog, "-c:a", "aac", "-b:a", f"{audio_kbit}k",
-                           "-movflags", "+faststart", str(out)], check=True, capture_output=True)
+    from progress import ffmpeg_run
+    ffmpeg_run(base + ["-pass", "1", "-passlogfile", passlog, "-an", "-f", "mp4", os.devnull],
+               dur, cb, 0.0, 0.5)
+    ffmpeg_run(base + ["-pass", "2", "-passlogfile", passlog, "-c:a", "aac", "-b:a", f"{audio_kbit}k",
+                       "-movflags", "+faststart", str(out)], dur, cb, 0.5, 0.5)
     return out
 
 
