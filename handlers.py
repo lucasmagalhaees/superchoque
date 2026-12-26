@@ -19,6 +19,7 @@ import stats
 import tools
 from admin import _btn, _kb, alert_spam, post_to_channel, request_access
 from config import ADMIN_ID, LOCAL_API, MAX_BYTES
+from progress import Progress
 from downloader import (
     COOKIE_ENV, COOKIES, DEFAULT_QUALITY, QUALITIES, SHRINK_SEM, cache_drop, cache_get, cache_key, cache_put, download,
     SPLIT_MIN_SECONDS, duration, find_links, link_get, link_id, make_caption, make_thumb, shrink,
@@ -394,9 +395,12 @@ async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, qualit
 
     await bot.send_chat_action(chat_id, ChatAction.UPLOAD_VIDEO)
     workdir = Path(tempfile.mkdtemp(prefix="xvid_"))
+    pr = Progress(edit)
+    await pr.__aenter__()
     try:
         try:
-            files, post = await asyncio.to_thread(download, url, workdir, source, quality)
+            pr.set("⏬ Baixando…", None)
+            files, post = await asyncio.to_thread(download, url, workdir, source, quality, False, pr.set)
         except Exception:
             await _download_health(bot, source, False)
             raise
@@ -415,21 +419,21 @@ async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, qualit
                 free = shutil.disk_usage(f.parent).free
                 if free < f.stat().st_size * 1.1:
                     raise DiskFull(f"precisa de {f.stat().st_size / 2**30:.1f} GB livres, tem {free / 2**30:.1f}")
-                if edit:
-                    await edit("✂️ Vídeo longo, fatiando em episódios de ~30 min (sem perder qualidade)…")
-                parts = await asyncio.to_thread(split_video, f)
+                stage = "✂️ Vídeo longo: fatiando em episódios de ~30 min (sem perder qualidade)…"
+                pr.set(stage, 0.0)
+                parts = await asyncio.to_thread(split_video, f, MAX_BYTES, pr.cb(stage))
                 f.unlink(missing_ok=True)  # libera disco
                 expanded += [(p, f"{i}/{len(parts)}") for i, p in enumerate(parts, 1)]
             else:
                 expanded.append((f, None))
         for f, part in expanded:
             if f.stat().st_size > MAX_BYTES:
-                if edit and SHRINK_SEM.locked():
-                    await edit("🗜️ Vídeo grande, na fila pra comprimir…")
+                if SHRINK_SEM.locked():
+                    pr.set("🗜️ Vídeo grande, na fila pra comprimir…", None)
+                    await pr.flush()
                 async with SHRINK_SEM:
-                    if edit:
-                        await edit("🗜️ Vídeo grande, comprimindo…")
-                    f = await asyncio.to_thread(shrink, f)
+                    pr.set("🗜️ Vídeo grande: comprimindo pra caber no Telegram…", 0.0)
+                    f = await asyncio.to_thread(shrink, f, pr.cb("🗜️ Vídeo grande: comprimindo pra caber no Telegram…"))
             if f.stat().st_size > MAX_BYTES:
                 if edit:
                     await bot.send_message(chat_id, "Mesmo comprimido passou do limite 😕")
@@ -440,8 +444,12 @@ async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, qualit
             cap = user_caption if not msgs else None  # legenda só no primeiro (álbum de vários vídeos)
             if part:
                 cap = f"🎞️ Episódio {part}" + (f"\n\n{cap}" if cap else "")
-            if edit and part:
-                await edit(f"📤 Enviando episódio {part}…")
+            if part:
+                n_done, n_all = (int(x) for x in part.split("/"))
+                pr.set(f"📤 Enviando episódio {part}…", (n_done - 1) / n_all)
+                await pr.flush()
+            else:
+                pr.set("📤 Enviando pro Telegram…", None)
             if LOCAL_API:
                 # servidor local na mesma máquina: passa o caminho, ele lê o arquivo direto
                 # (mandar os bytes faz ele gravar mais uma cópia inteira no disco do sistema)
@@ -463,6 +471,7 @@ async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, qualit
         await _after_deliver(bot, user_id, msgs, post)
         return msgs
     finally:
+        await pr.__aexit__(None, None, None)
         shutil.rmtree(workdir, ignore_errors=True)
 
 
@@ -486,7 +495,9 @@ async def _job_audio(bot, p: dict, resumed: bool) -> None:
             await bot.send_chat_action(chat_id, ChatAction.UPLOAD_VOICE)
             workdir = Path(tempfile.mkdtemp(prefix="xaud_"))
             try:
-                files, post = await asyncio.to_thread(download, url, workdir, source, "audio", True)
+                async with Progress(edit) as pr:
+                    pr.set("🎵 Tirando o áudio…", None)
+                    files, post = await asyncio.to_thread(download, url, workdir, source, "audio", True, pr.set)
                 if not files:
                     await edit("Não achei áudio nesse post.")
                     return
@@ -523,7 +534,9 @@ async def _job_to_feed(bot, p: dict, resumed: bool) -> None:
     workdir = Path(tempfile.mkdtemp(prefix="xfeed_"))
     try:
         await edit("🎧 Tirando o áudio pro seu feed…")
-        files, post = await asyncio.to_thread(download, url, workdir, source, "audio", True)
+        async with Progress(edit) as pr:
+            pr.set("🎧 Tirando o áudio pro seu feed…", None)
+            files, post = await asyncio.to_thread(download, url, workdir, source, "audio", True, pr.set)
         if not files:
             await edit("Não achei áudio nesse post.")
             return
