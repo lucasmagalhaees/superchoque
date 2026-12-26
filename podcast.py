@@ -699,15 +699,72 @@ def viewers_now(token: str, now: float | None = None) -> int:
     return len(stack)
 
 
-def admit(key, token: str, device: str, now: float | None = None) -> bool:
+_vinfo: dict[str, dict[str, dict]] = {}   # token -> aparelho -> {"ip", "ua", "since"}
+_kicked: dict[str, dict[str, float]] = {}  # token -> aparelho -> até quando tá barrado
+KICK_MINUTES = 30
+
+
+def is_kicked(token: str, device: str, now: float | None = None) -> bool:
+    until = _kicked.get(token, {}).get(device)
+    return bool(until and (now or time.time()) < until)
+
+
+def track(token: str, device: str, ip: str = "", ua: str = "", now: float | None = None) -> None:
+    """Marca o aparelho como assistindo (pra lista 👀 e pro derrubar), sem limite."""
+    now = now or time.time()
+    _viewers.setdefault(token, {})[device] = now
+    info = _vinfo.setdefault(token, {}).setdefault(device, {"since": now})
+    info.update(ip=ip or info.get("ip", ""), ua=ua or info.get("ua", ""))
+
+
+def admit(key, token: str, device: str, now: float | None = None, ip: str = "", ua: str = "") -> bool:
     """True = pode assistir. Já tá na pilha: renova. Tem vaga: empilha. Cheia: o recém-chegado sai."""
     now = now or time.time()
+    if is_kicked(token, device, now):
+        return False
     viewers_now(token, now)
     stack = _viewers.setdefault(token, {})
     if device in stack or len(stack) < max_viewers(key):
-        stack[device] = now
+        track(token, device, ip, ua, now)
         return True
     return False
+
+
+def watching(key, now: float | None = None) -> list[dict]:
+    """Quem tá assistindo agora (mais antigo primeiro)."""
+    token = _token(key)
+    viewers_now(token, now)
+    out = []
+    for dev, seen in _viewers.get(token, {}).items():
+        info = _vinfo.get(token, {}).get(dev, {})
+        out.append({"dev": dev, "seen": seen, "since": info.get("since", seen), "ip": info.get("ip", ""),
+                    "ua": _ua_name(info.get("ua", ""))})
+    return out
+
+
+def _ua_name(ua: str) -> str:
+    u = ua.lower()
+    for k, name in (("appletv", "Apple TV"), ("crkey", "Chromecast"), ("smart-tv", "Smart TV"), ("tizen", "TV Samsung"),
+                    ("webos", "TV LG"), ("pocket casts", "Pocket Casts"), ("overcast", "Overcast"),
+                    ("applecoremedia", "Apple (AirPlay/Podcasts)"), ("iphone", "iPhone"), ("ipad", "iPad"),
+                    ("android", "Android"), ("macintosh", "Mac"), ("windows", "Windows"), ("linux", "Linux")):
+        if k in u:
+            return name
+    return ua[:30] or "?"
+
+
+def kick(key, device: str | None = None) -> int:
+    """Derruba um aparelho (ou todos) e barra por KICK_MINUTES. Libera também a trava de 1 aparelho."""
+    token = _token(key)
+    stack = _viewers.get(token, {})
+    devs = [device] if device else list(stack)
+    until = time.time() + KICK_MINUTES * 60
+    for d in devs:
+        stack.pop(d, None)
+        _vinfo.get(token, {}).pop(d, None)
+        _kicked.setdefault(token, {})[d] = until
+    _active.pop(token, None)
+    return len(devs)
 
 
 def _device_id(request) -> str:
@@ -751,8 +808,14 @@ async def http_media(request: web.Request) -> web.StreamResponse:
     ua = request.headers.get("User-Agent", "")
     log.info("media %s uid=%s ip=%s range=%s ua=%s", fname, uid, ip,
              request.headers.get("Range", "-"), ua[:60])
-    if is_public(uid) and not admit(uid, token, _device_id(request), now):
-        raise web.HTTPTooManyRequests(text="Lotado: tem gente demais assistindo agora. Tenta daqui a pouco.")
+    dev = _device_id(request)
+    if is_kicked(token, dev, now):
+        raise web.HTTPForbidden(text="O dono do feed liberou a vaga pra outra pessoa. Tenta mais tarde.")
+    if is_public(uid):
+        if not admit(uid, token, dev, now, ip, ua):
+            raise web.HTTPTooManyRequests(text="Lotado: tem gente demais assistindo agora. Tenta daqui a pouco.")
+    else:
+        track(token, dev, ip, ua, now)
     if single_device(uid):
         # "aparelho" = app/sistema (User-Agent). Assim o mesmo celular trocando de IPv4 pra IPv6
         # ou de Wi-Fi pra 4G não é barrado; outro aparelho/app no mesmo período é.
@@ -833,7 +896,8 @@ async def http_watch(request: web.Request) -> web.StreamResponse:
     if not key:
         raise web.HTTPNotFound()
     dev = request.cookies.get("sv") or uuid.uuid4().hex
-    if is_public(key) and not admit(key, token, dev):
+    ip, ua = _client_ip(request), request.headers.get("User-Agent", "")
+    if is_kicked(token, dev) or (is_public(key) and not admit(key, token, dev, None, ip, ua)):
         resp = web.Response(status=429, content_type="text/html", text=(
             "<!DOCTYPE html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
             "<meta http-equiv=refresh content=30><body style='font:16px system-ui;background:#0f1115;color:#eee;"
@@ -852,7 +916,14 @@ async def http_ping(request: web.Request) -> web.StreamResponse:
     key = _uid_by_token(token)
     if not key:
         raise web.HTTPNotFound()
-    ok = not is_public(key) or admit(key, token, _device_id(request))
+    dev, ip, ua = _device_id(request), _client_ip(request), request.headers.get("User-Agent", "")
+    if is_kicked(token, dev):
+        ok = False
+    elif is_public(key):
+        ok = admit(key, token, dev, None, ip, ua)
+    else:
+        track(token, dev, ip, ua)
+        ok = True
     return web.json_response({"ok": ok, "now": viewers_now(token), "max": max_viewers(key)},
                              status=200 if ok else 429)
 

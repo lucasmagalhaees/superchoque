@@ -80,7 +80,8 @@ def feed_page(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
                      _btn("✏️ Renomear série", "fd:rn")])
     elif "." in k:
         rows.append([_btn("✏️ Renomear feed", "fd:rn")])
-    rows.append([_btn(f"📚 Meus feeds ({n_feeds})", "fd:l")])
+    rows.append([_btn(f"👀 Assistindo agora ({len(podcast.watching(k))})", "fd:w"),
+                 _btn(f"📚 Meus feeds ({n_feeds})", "fd:l")])
     pend = podcast.pending_optimize(k)
     if pend:
         rows.append([_btn(f"⚙️ Otimizar {pend} episódio(s) pesado(s)", "myopt")])
@@ -432,6 +433,23 @@ async def on_feeds_button(update: Update, context: ContextTypes.DEFAULT_TYPE, da
                 log.exception("falha ao remover duplicados")
                 await msg.edit_text("❌ Não consegui verificar os duplicados.")
         asyncio.get_running_loop().create_task(run())
+    elif act in ("w", "k", "K"):  # 👀 quem tá assistindo / derrubar
+        k = podcast.active_feed(uid)
+        if act == "k":
+            lst = podcast.watching(k)
+            i = int(parts[2])
+            if i < len(lst):
+                podcast.kick(k, lst[i]["dev"])
+                await q.answer(f"🚫 Derrubado ({lst[i]['ua']}). Fica barrado {podcast.KICK_MINUTES} min.")
+            else:
+                await q.answer("Já saiu.")
+        elif act == "K":
+            n = podcast.kick(k)
+            await q.answer(f"🧹 {n} derrubado(s). Barrados por {podcast.KICK_MINUTES} min; a vaga é sua.",
+                           show_alert=True)
+        else:
+            await q.answer()
+        await _edit(q, watching_page(uid))
     elif act == "pb":
         k = podcast.active_feed(uid)
         on = not podcast.is_public(k)
@@ -513,3 +531,27 @@ def recent_page(uid: int, pick: set) -> tuple[str, InlineKeyboardMarkup]:
     if any(r["dur"] is None for r in items):
         lines.append("\n? = duração desconhecida: é checada na hora de adicionar (curto demais é pulado).")
     return "\n".join(lines)[:4000], InlineKeyboardMarkup(rows)
+
+
+def watching_page(uid: int) -> tuple[str, InlineKeyboardMarkup]:
+    import time
+    k = podcast.active_feed(uid)
+    lst = podcast.watching(k)
+    lines = [f"👀 Assistindo “{podcast.feed_name(k) if '.' in k else 'seu feed'}” agora"]
+    if podcast.is_public(k):
+        lines[0] += f" ({len(lst)}/{podcast.max_viewers(k)})"
+    lines.append("")
+    rows = []
+    now = time.time()
+    for i, v in enumerate(lst):
+        ip = v["ip"].rsplit(".", 1)[0] + ".x" if v["ip"].count(".") == 3 else v["ip"][:14]
+        lines.append(f"{i + 1}. {v['ua']} · {ip} · há {int((now - v['since']) // 60)} min")
+        rows.append(_btn(f"🚫 {i + 1}", f"fd:k:{i}"))
+    if not lst:
+        lines.append("Ninguém agora.")
+    kb = [rows[j:j + 4] for j in range(0, len(rows), 4)]
+    if lst:
+        kb.append([_btn("🧹 Derrubar todos", "fd:K")])
+    kb.append([_btn("🔄 Atualizar", "fd:w"), _btn("⬅️ Voltar", "epl:0")])
+    lines.append(f"\nDerrubado fica barrado por {podcast.KICK_MINUTES} min (a página dele mostra que a vaga foi liberada).")
+    return "\n".join(lines), InlineKeyboardMarkup(kb)

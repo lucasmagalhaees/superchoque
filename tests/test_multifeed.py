@@ -183,3 +183,20 @@ def test_link_do_feed_vira_pagina_no_navegador():
     for acc in ("application/rss+xml", "*/*", ""):
         assert not podcast._wants_html(make_mocked_request("GET", "/feed/x.xml", headers={"Accept": acc}))
     assert not podcast._wants_html(make_mocked_request("GET", "/feed/x.xml?rss=1", headers={"Accept": "text/html"}))
+
+
+def test_derrubar_quem_ta_assistindo():
+    s = podcast.create_feed(6700, "Cheia", "series")
+    podcast.set_series_opt(s, public=True, max_viewers=2)
+    tok = podcast._token(s)
+    t = 5000.0
+    assert podcast.admit(s, tok, "tv", t, "1.2.3.4", "AppleTV11,1")
+    assert podcast.admit(s, tok, "cel", t, "5.6.7.8", "Mozilla (iPhone)")
+    assert not podcast.admit(s, tok, "eu", t)                       # lotado
+    assert [v["ua"] for v in podcast.watching(s, t)] == ["Apple TV", "iPhone"]
+    podcast.kick(s, "cel")
+    assert podcast.admit(s, tok, "eu", t + 1)                       # vaga liberada pra mim
+    assert not podcast.admit(s, tok, "cel", t + 2)                  # derrubado fica barrado
+    assert podcast.kick(s) == 2 and podcast.watching(s, t + 3) == []
+    text, kb = feedui.watching_page(6700)
+    assert "Ninguém" in text
