@@ -102,11 +102,13 @@ def episode_page(uid: int, ep: dict, page: int) -> tuple[str, InlineKeyboardMark
     left = podcast.expires_in_days(k, ep)
     prazo = "📌 fixado (não some)" if ep.get("pinned") else ("sem prazo" if left is None else f"some em {left:.1f} dias")
     mins = int(ep.get("duration") or 0) // 60
-    text = (f"🎧 {ep['title']}\n\n⏱️ {mins} min · 💾 {ep['size'] / 1024 / 1024:.0f} MB\n🗓️ {prazo}")
+    icon = "📺" if ep.get("mime", "").startswith("video") else "🎧"
+    text = (f"{icon} {ep['title']}\n\n⏱️ {mins} min · 💾 {ep['size'] / 1024 / 1024:.0f} MB\n🗓️ {prazo}")
     eid = ep["id"]
     rows = [
         [_btn("✏️ Renomear", f"ep:r:{eid}:{page}"),
          _btn("📌 Desafixar" if ep.get("pinned") else "📌 Fixar", f"ep:p:{eid}:{page}")],
+        [_btn("📦 Mover pra outro feed", f"ep:m:{eid}:{page}"), _btn("✂️ Cortar", f"ep:c:{eid}:{page}")],
         [_btn("🗑️ Apagar", f"ep:d:{eid}:{page}")],
         [_btn("⬅️ Voltar", f"epl:{page}")],
     ]
@@ -254,6 +256,36 @@ async def on_user_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await q.answer()
         await context.bot.send_message(
             uid, f"✏️ Manda o novo nome pra “{ep['title'][:60]}” (ou “cancelar”).")
+    elif action == "m":  # 📦 escolher o feed de destino
+        others = [f for f in podcast.user_feeds(uid) if f != k]
+        await q.answer()
+        if not others:
+            await _edit(q, ("📦 Você só tem um feed. Cria outro em /meusfeeds.",
+                            InlineKeyboardMarkup([[_btn("⬅️ Voltar", f"ep:o:{eid}:{page}")]])))
+            return
+        rows = [[_btn(("📺 " if podcast.is_series(f) else "🎧 ")
+                      + (podcast.feed_name(f) if "." in f else "Feed principal"), f"ep:M:{eid}:{i}")]
+                for i, f in enumerate(others)]
+        rows.append([_btn("⬅️ Voltar", f"ep:o:{eid}:{page}")])
+        await _edit(q, (f"📦 Mover “{ep['title'][:60]}” pra qual feed?", InlineKeyboardMarkup(rows)))
+    elif action == "M":
+        others = [f for f in podcast.user_feeds(uid) if f != k]
+        dst = others[page] if page < len(others) else None
+        moved = dst and podcast.move_episode(k, eid, dst)
+        if not moved:
+            await q.answer("Não deu pra mover.", show_alert=True)
+            return
+        await q.answer(f"📦 Movido pra “{podcast.feed_name(dst) if '.' in dst else 'Feed principal'}”"
+                       f" como {moved['title'][:40]}", show_alert=True)
+        await _edit(q, feed_page(uid))
+    elif action == "c":  # ✂️ cortar: o próximo texto diz como
+        context.user_data["cut_ep"] = (k, eid)
+        await q.answer()
+        dur = int(ep.get("duration") or 0)
+        await context.bot.send_message(
+            uid, f"✂️ Cortar “{ep['title'][:60]}” ({dur // 3600}:{dur % 3600 // 60:02d}:{dur % 60:02d})\n\n"
+                 "Manda:\n• o trecho pra manter: 10:00-45:30\n• ou pra dividir em partes: dividir 30 "
+                 "(partes de 30 min)\n\nNão recomprime, é rapidinho. (ou “cancelar”)")
     elif action == "d":
         await q.answer()
         await _edit(q, (f"🗑️ Apagar “{ep['title'][:60]}”? Não dá pra desfazer.",
@@ -555,3 +587,57 @@ def watching_page(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     kb.append([_btn("🔄 Atualizar", "fd:w"), _btn("⬅️ Voltar", "epl:0")])
     lines.append(f"\nDerrubado fica barrado por {podcast.KICK_MINUTES} min (a página dele mostra que a vaga foi liberada).")
     return "\n".join(lines), InlineKeyboardMarkup(kb)
+
+
+async def on_cut_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """✂️ Cortar/dividir episódio do feed. True = tratou."""
+    pend = context.user_data.pop("cut_ep", None) if context.user_data is not None else None
+    if not pend:
+        return False
+    import re
+
+    import tools
+    from progress import Progress
+    k, eid = pend
+    text = (update.message.text or "").strip().lower()
+    if not text or text in ("cancelar", "/cancelar"):
+        await update.message.reply_text("Cancelado.")
+        return True
+    ep = podcast.get_episode(k, eid)
+    if not ep:
+        await update.message.reply_text("Esse episódio não existe mais.")
+        return True
+    m = re.match(r"dividir\s+(\d+(?:[.,]\d+)?)", text)
+    rng = None if m else tools.parse_range(text)
+    if not m and not rng:
+        context.user_data["cut_ep"] = pend
+        await update.message.reply_text("Não entendi. Ex.: 10:00-45:30 ou dividir 30")
+        return True
+    msg = await update.message.reply_text("✂️ Começando…")
+
+    async def edit(t):
+        await msg.edit_text(t)
+
+    async def run():
+        try:
+            async with Progress(edit, title=f"✂️ {ep['title'][:60]}") as pr:
+                if m:
+                    mins = float(m.group(1).replace(",", "."))
+                    st = f"Dividindo em partes de {mins:g} min…"
+                    pr.set(st, 0.0)
+                    new = await asyncio.to_thread(podcast.split_episode, k, eid, mins, pr.cb(st))
+                    done = (f"✅ Dividido em {len(new)} parte(s):\n" + "\n".join(f"• {e['title'][:70]}" for e in new)
+                            if len(new) > 1 else "Já é mais curto que isso, nada pra dividir.")
+                else:
+                    start, end = rng
+                    end = min(end, ep.get("duration") or end)
+                    st = f"Mantendo {tools.fmt_time(start)}–{tools.fmt_time(end)}…"
+                    pr.set(st, 0.0)
+                    e = await asyncio.to_thread(podcast.trim_episode, k, eid, start, end, pr.cb(st))
+                    done = f"✅ Cortado: agora tem {tools.fmt_time(e['duration'])}."
+            await msg.edit_text(done)
+        except Exception:
+            log.exception("falha ao cortar episódio")
+            await msg.edit_text("❌ Não consegui cortar esse episódio.")
+    asyncio.get_running_loop().create_task(run())
+    return True
