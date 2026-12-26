@@ -73,6 +73,7 @@ def feed_page(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
         rows.append([_btn(f"⏱️ Só vídeos ≥ {podcast.series_min_minutes(k)} min", "fd:mm"),
                      _btn(f"🤖 Automático: {'✅' if podcast.series_auto(k) else '❌'}", "fd:au")])
         mv = podcast.feed_meta(k).get("max_viewers")
+        rows.append([_btn("🧹 Remover duplicados", "fd:dd")])
         rows.append([_btn(f"🌍 Público: {'✅' if podcast.is_public(k) else '❌'}", "fd:pb"),
                      _btn(f"👥 Até {podcast.max_viewers(k)}{' (auto)' if not mv else ''} juntos", "fd:mv")])
         rows.append([_btn(f"➕ Nova temporada ({podcast.season(k) + 1})", "fd:se"),
@@ -415,6 +416,22 @@ async def on_feeds_button(update: Update, context: ContextTypes.DEFAULT_TYPE, da
         await q.answer(f"🤖 Ligado: vídeo ≥ {podcast.series_min_minutes(k)} min que o bot te mandar entra sozinho"
                        if on else "🤖 Desligado", show_alert=on)
         await _edit(q, feed_page(uid))
+    elif act == "dd":
+        k = podcast.active_feed(uid)
+        await q.answer("🧹 Procurando duplicados…")
+        msg = await q.message.reply_text("🧹 Procurando duplicados…")
+
+        async def run():
+            try:
+                gone = await podcast.dedupe(k, edit=msg.edit_text)
+                text = ("✅ Nenhum duplicado." if not gone else
+                        f"🧹 Removi {len(gone)} duplicado(s) e renumerei os episódios:\n"
+                        + "\n".join(f"• {e['title'][:70]}" for e in gone[:20]))
+                await msg.edit_text(text)
+            except Exception:
+                log.exception("falha ao remover duplicados")
+                await msg.edit_text("❌ Não consegui verificar os duplicados.")
+        asyncio.get_running_loop().create_task(run())
     elif act == "pb":
         k = podcast.active_feed(uid)
         on = not podcast.is_public(k)

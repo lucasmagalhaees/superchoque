@@ -1214,6 +1214,82 @@ def series_title(caption: str | None, name: str | None) -> str:
     return _clean_filename(name) if name else ""
 
 
+# ---------------------------------------------------------------- 🧹 duplicatas (impressão digital do vídeo)
+# Mesmo vídeo em arquivos diferentes (outra qualidade, recomprimido, baixado de novo) não bate pelo hash.
+# Então cada episódio ganha uma "impressão digital": 8 quadros em pontos fixos (5%…95%), cada um reduzido
+# a 9×8 cinza e virado num dHash de 64 bits. Dois vídeos são o mesmo se a duração bate (diferença < 1 s ou 2%) e os quadros
+# batem (distância média ≤ 10 bits de 64). Barato: 8 seeks rápidos, sem decodificar o vídeo todo.
+FP_POINTS = (0.05, 0.17, 0.3, 0.42, 0.55, 0.68, 0.8, 0.95)
+
+
+def video_fingerprint(path: Path, dur: float) -> list[int] | None:
+    if not dur:
+        return None
+    out = []
+    for f in FP_POINTS:
+        r = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{dur * f:.2f}", "-i", str(path), "-frames:v", "1",
+                            "-vf", "scale=9:8,format=gray", "-f", "rawvideo", "-"], capture_output=True, timeout=60)
+        px = r.stdout
+        if len(px) < 72:
+            return None
+        bits = 0
+        for y in range(8):
+            for x in range(8):
+                bits = (bits << 1) | (px[y * 9 + x] > px[y * 9 + x + 1])
+        out.append(bits)
+    return out
+
+
+def same_video(a: dict, b: dict) -> bool:
+    fa, fb = a.get("vfp"), b.get("vfp")
+    if not fa or not fb or len(fa) != len(fb):
+        return False
+    da, db = a.get("duration") or 0, b.get("duration") or 0
+    if abs(da - db) >= max(1.0, 0.02 * max(da, db)):
+        return False
+    return sum(bin(x ^ y).count("1") for x, y in zip(fa, fb)) / len(fa) <= 10
+
+
+def find_same(key, ep: dict) -> dict | None:
+    return next((e for e in _state["episodes"].get(str(key), []) if e is not ep and same_video(e, ep)), None)
+
+
+async def dedupe(key, edit=None) -> list[dict]:
+    """Calcula as impressões que faltam e apaga as cópias (fica o episódio mais antigo).
+    Depois renumera cada temporada (sem buracos). Devolve os apagados."""
+    key = str(key)
+    eps = _state["episodes"].get(key, [])
+    todo = [e for e in eps if "vfp" not in e and e.get("mime", "").startswith("video")]
+    for i, e in enumerate(todo):
+        if edit:
+            await edit(f"🧹 Analisando {i + 1}/{len(todo)}: {e['title'][:50]}")
+        e["vfp"] = await asyncio.to_thread(video_fingerprint, MEDIA_DIR / key / e["file"], e.get("duration") or 0)
+    removed, keep = [], []
+    for e in sorted(eps, key=lambda x: x["ts"]):
+        if any(same_video(k, e) or (e.get("sha") and e.get("sha") == k.get("sha")) for k in keep):
+            removed.append(e)
+        else:
+            keep.append(e)
+    for e in removed:
+        eps.remove(e)
+        _delete_episode(key, e)
+    if removed and is_series(key):
+        renumber(key)
+    _save()
+    return removed
+
+
+def renumber(key) -> None:
+    """E1, E2, E3… de novo em cada temporada, na ordem atual (e o título acompanha)."""
+    by_season: dict[int, list] = {}
+    for e in sorted(_state["episodes"].get(str(key), []), key=lambda x: (x.get("season", 1), x.get("episode", 0))):
+        by_season.setdefault(e.get("season", 1), []).append(e)
+    for s, lst in by_season.items():
+        for n, e in enumerate(lst, 1):
+            e["title"] = re.sub(r"^T\d+E\d+", f"T{s}E{n}", e["title"])
+            e["episode"] = n
+
+
 async def ingest_video(key: str, src: Path, workdir: Path, title: str, edit, unique: str | None = None) -> str:
     """Põe um vídeo na série (temporada atual, próximo número). Sem recomprimir: só ajusta pra tocar rápido."""
     key = str(key)
@@ -1221,23 +1297,30 @@ async def ingest_video(key: str, src: Path, workdir: Path, title: str, edit, uni
     dup = _find_dup(key, "sha", sha)
     if dup:
         return _dup_msg(dup)
-    await edit("📺 Preparando o episódio…")
+    await edit("📺 Ajustando o vídeo pra tocar rápido no navegador…")
     out = workdir / "fast.mp4"
     proc = await asyncio.to_thread(subprocess.run, ["ffmpeg", "-v", "error", "-y", "-i", str(src), "-map", "0",
                                    "-c", "copy", "-movflags", "+faststart", str(out)], capture_output=True)
     if proc.returncode != 0 or not out.exists():
         out = src  # formato estranho: vai como veio
+    dur = await asyncio.to_thread(probe_duration, out)
+    await edit("🧹 Conferindo se já não tá na série…")
+    vfp = await asyncio.to_thread(video_fingerprint, out, dur)
+    twin = find_same(key, {"vfp": vfp, "duration": dur})
+    if twin:  # mesmo vídeo com outro arquivo (outra qualidade/baixado de novo)
+        return f"♻️ Esse vídeo já tá na série: “{twin['title'][:80]}”. Não adicionei de novo."
     s = season(key)
     n = next_episode_number(key, s)
     ep_id = uuid.uuid4().hex[:12]
     dest = MEDIA_DIR / key / f"{ep_id}.mp4"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(out), dest)
+    await edit("💾 Guardando no volume…")
+    await asyncio.to_thread(shutil.move, str(out), dest)
     title = title or f"Episódio {n}"
     eps = _state["episodes"].setdefault(key, [])
     eps.append({"id": ep_id, "title": f"T{s}E{n} · {title}"[:200], "file": dest.name, "mime": "video/mp4",
-                "size": dest.stat().st_size, "duration": int(await asyncio.to_thread(probe_duration, dest)),
-                "ts": time.time(), "src": unique, "sha": sha, "opt": True, "season": s, "episode": n})
+                "size": dest.stat().st_size, "duration": int(dur),
+                "ts": time.time(), "src": unique, "sha": sha, "opt": True, "season": s, "episode": n, "vfp": vfp})
     stats.record(owner_of(key), "audio", dest.stat().st_size)
     prune(key)
     _save()
