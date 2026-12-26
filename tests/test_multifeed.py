@@ -58,3 +58,22 @@ def test_serie_com_temporadas_no_rss(tmp_path):
 def test_titulo_do_episodio_tira_marcador_de_parte():
     assert podcast.series_title("🎞️ Episódio 2/6\n\nLive do fulano\nmais texto", None) == "Live do fulano"
     assert podcast.series_title(None, "S01E03 - Piloto.mp4") != ""
+
+
+def test_recentes_filtra_por_duracao_e_ja_na_serie():
+    import types
+    uid = 6300
+    s = podcast.create_feed(uid, "Lives", "series")
+    for i, dur in enumerate([60, 400, 900, 1800]):
+        v = types.SimpleNamespace(file_id=f"f{i}", file_unique_id=f"u{i}", duration=dur, file_size=10)
+        podcast.remember_video(uid, v, f"🎞️ Episódio {i + 1}/4\n\nLive {i}")
+    got = podcast.recent_for(uid, s)
+    assert [r["unique"] for r in got] == ["u3", "u2", "u1"]  # 60 s fica de fora (mín. 5 min)
+    assert got[0]["title"] == "Live 3"
+    podcast._state["episodes"].setdefault(s, []).append({"id": "e", "title": "x", "file": "x", "src": "u2",
+                                                          "ts": 1, "season": 1, "episode": 1})
+    assert [r["unique"] for r in podcast.recent_for(uid, s)] == ["u3", "u1"]  # já tá na série
+    podcast.set_series_opt(s, min_minutes=20)
+    assert [r["unique"] for r in podcast.recent_for(uid, s)] == ["u3"]
+    text, kb = feedui.recent_page(uid, {"u3"})
+    assert "✅ 30min · Live 3" in str(kb.inline_keyboard)

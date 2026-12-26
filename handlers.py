@@ -350,6 +350,27 @@ async def _download_health(bot, source: str, ok: bool) -> None:
             log.warning("não consegui mandar o alerta de downloads")
 
 
+async def _after_deliver(bot, user_id: int, msgs: list, post: dict) -> None:
+    """Guarda os vídeos na lista de recentes (pra 📺 série) e, se a série ativa tá no automático,
+    põe lá os que passam do mínimo de duração."""
+    import podcast
+    try:
+        title = post.get("title") or ""
+        for i, m in enumerate(msgs):
+            if m.video:
+                t = f"{title} ({i + 1}/{len(msgs)})" if len(msgs) > 1 and title else title
+                podcast.remember_video(user_id, m.video, t)
+        key = podcast.active_feed(user_id)
+        if podcast.is_series(key) and podcast.series_auto(key) and can(user_id, "audio"):
+            items = podcast.recent_for(user_id, key, limit=len(msgs))
+            mine = {m.video.file_unique_id for m in msgs if m.video}
+            items = [r for r in items if r["unique"] in mine]
+            if items:
+                asyncio.get_running_loop().create_task(podcast.add_recent(bot, key, user_id, items))
+    except Exception:
+        log.exception("falha ao guardar vídeo recente")
+
+
 async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, quality: str = DEFAULT_QUALITY,
                   edit=None, reply_to: int | None = None, kb=None, silent: bool = False) -> list:
     """Manda o(s) vídeo(s) do link pro chat, com o texto do post na legenda. Usa o cache (file_id)
@@ -365,6 +386,7 @@ async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, qualit
                 cap = caption_for(user_id, cached.get("post"), cached.get("caption")) if i == 0 else None
                 msgs.append(await bot.send_video(chat_id, video=fid, caption=cap, **common))
                 stats.record(user_id, source, 0)  # reenvio pelo Telegram: sem tráfego nosso
+            await _after_deliver(bot, user_id, msgs, cached.get("post") or {})
             return msgs
         except Exception:
             log.warning("cache inválido pra %s, baixando de novo", key)
@@ -436,6 +458,7 @@ async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, qualit
             if part:
                 f.unlink(missing_ok=True)  # já foi: libera o disco antes da próxima parte
         cache_put(key, {"ids": [m.video.file_id for m in msgs if m.video], "caption": caption, "post": post})
+        await _after_deliver(bot, user_id, msgs, post)
         return msgs
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
