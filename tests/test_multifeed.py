@@ -132,3 +132,44 @@ def test_publico_pilha_de_espectadores():
     assert podcast.admit(s, tok, "d", t + 200)          # depois que os outros saíram (sem ping), entra
     podcast.set_series_opt(s, max_viewers=0)
     assert 1 <= podcast.max_viewers(s) <= 10            # automático
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="sem ffmpeg")
+def test_duplicado_por_impressao_digital(tmp_path):
+    def enc(name, src, extra):
+        f = tmp_path / name
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", src, "-c:v", "libx264",
+                        "-preset", "ultrafast", *extra, str(f)], check=True)
+        return f
+    a = enc("a.mp4", "mandelbrot=size=320x240:rate=25,trim=duration=12", ["-crf", "20"])
+    b = enc("b.mp4", "mandelbrot=size=320x240:rate=25,trim=duration=12,scale=160:120", ["-crf", "35"])
+    c = enc("c.mp4", "testsrc2=size=320x240:rate=25:d=12", [])
+    fp = {n: podcast.video_fingerprint(f, 12) for n, f in (("a", a), ("b", b), ("c", c))}
+    ep = {n: {"vfp": fp[n], "duration": 12} for n in fp}
+    assert podcast.same_video(ep["a"], ep["b"])       # mesma coisa, outra qualidade/tamanho
+    assert not podcast.same_video(ep["a"], ep["c"])   # outro vídeo, mesma duração
+
+    s = podcast.create_feed(6600, "Dup", "series")
+
+    async def edit(*a, **k):
+        pass
+
+    async def go():
+        out = []
+        for n, f in (("a", a), ("c", c), ("b", b)):
+            w = tmp_path / f"w{n}"
+            w.mkdir()
+            out.append(await podcast.ingest_video(s, f, w, n, edit))
+        return out
+    msgs = asyncio.run(go())
+    assert "já tá na série" in msgs[2]
+    assert [e["title"] for e in podcast._state["episodes"][s]] == ["T1E1 · a", "T1E2 · c"]
+    # duplicado que entrou antes da impressão existir: o 🧹 acha e renumera
+    first = podcast._state["episodes"][s][0]
+    dup = dict(first, id="zz", file="zz.mp4", ts=first["ts"] + 999, title="T1E3 · copia", episode=3, sha="x")
+    dup.pop("vfp")
+    shutil.copy(podcast.MEDIA_DIR / s / first["file"], podcast.MEDIA_DIR / s / "zz.mp4")
+    podcast._state["episodes"][s].append(dup)
+    gone = asyncio.run(podcast.dedupe(s))
+    assert [e["id"] for e in gone] == ["zz"]
+    assert [e["episode"] for e in podcast._state["episodes"][s]] == [1, 2]
