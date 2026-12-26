@@ -137,6 +137,7 @@ def main() -> None:
     app.add_handler(CommandHandler("buscar", only_allowed(tools.cmd_search)))
     app.add_handler(CommandHandler("salvos", only_allowed(tools.cmd_saved)))
     app.add_handler(CommandHandler("favorito", groups.cmd_favorite))  # funciona no grupo e no privado
+    app.add_handler(MessageHandler(filters.StatusUpdate.USERS_SHARED, groups.on_user_shared))
     app.add_handler(CommandHandler("baixar", cmd_download_group))
     app.add_handler(CommandHandler("seguir", only_allowed(need_perm("yt", follows.cmd_follow))))
     app.add_handler(CommandHandler("seguindo", only_allowed(follows.cmd_following)))
