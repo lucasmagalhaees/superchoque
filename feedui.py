@@ -64,8 +64,7 @@ def feed_page(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
             nav.append(_btn("▶️", f"epl:{page + 1}"))
         rows.append(nav)
     if series:
-        n_recent = len(podcast.recent_for(uid, k))
-        rows.append([_btn(f"➕ Pôr vídeos recentes ({n_recent})", "fd:r")])
+        rows.append([_btn("➕ Pôr vídeos recentes / do histórico", "fd:r")])
         rows.append([_btn(f"⏱️ Só vídeos ≥ {podcast.series_min_minutes(k)} min", "fd:mm"),
                      _btn(f"🤖 Automático: {'✅' if podcast.series_auto(k) else '❌'}", "fd:au")])
         rows.append([_btn(f"➕ Nova temporada ({podcast.season(k) + 1})", "fd:se"),
@@ -375,13 +374,13 @@ async def on_feeds_button(update: Update, context: ContextTypes.DEFAULT_TYPE, da
         await _edit(q, recent_page(uid, pick))
     elif act == "T":  # marcar todos
         k = podcast.active_feed(uid)
-        context.user_data["pick"] = {r["unique"] for r in podcast.recent_for(uid, k)}
+        context.user_data["pick"] = {r["unique"] for r in podcast.candidates(uid, k)}
         await q.answer()
         await _edit(q, recent_page(uid, context.user_data["pick"]))
     elif act == "go":
         k = podcast.active_feed(uid)
         pick = context.user_data.pop("pick", set())
-        items = [r for r in podcast.recent_for(uid, k) if r["unique"] in pick]
+        items = [r for r in podcast.candidates(uid, k) if r["unique"] in pick]
         if not items:
             await q.answer("Marca pelo menos um.")
             return
@@ -425,7 +424,7 @@ async def on_feeds_button(update: Update, context: ContextTypes.DEFAULT_TYPE, da
 
 def recent_page(uid: int, pick: set) -> tuple[str, InlineKeyboardMarkup]:
     k = podcast.active_feed(uid)
-    items = podcast.recent_for(uid, k)
+    items = podcast.candidates(uid, k)
     mins = podcast.series_min_minutes(k)
     if not items:
         return (f"📺 Nenhum vídeo recente {'com ' + str(mins) + ' min ou mais ' if mins else ''}fora da série.\n\n"
@@ -434,9 +433,12 @@ def recent_page(uid: int, pick: set) -> tuple[str, InlineKeyboardMarkup]:
     rows = []
     for r in items:
         mark = "✅" if r["unique"] in pick else "⬜"
-        rows.append([_btn(f"{mark} {int(r['dur'] // 60)}min · {r['title'][:40]}", f"fd:t:{r['unique']}")])
+        dur = "🕘" if r["dur"] is None else f"{int(r['dur'] // 60)}min"
+        rows.append([_btn(f"{mark} {dur} · {r['title'][:40]}", f"fd:t:{r['unique']}")])
     rows.append([_btn("☑️ Marcar todos", "fd:T"), _btn(f"➕ Adicionar ({len(pick)})", "fd:go")])
     rows.append([_btn("⬅️ Voltar", "epl:0")])
     return (f"📺 Últimos vídeos que o bot te mandou ({'≥ ' + str(mins) + ' min, ' if mins else ''}fora da série).\n"
             f"Marca os que vão pra “{podcast.feed_name(k)}” (entram na temporada {podcast.season(k)}, "
-            "do mais antigo pro mais novo):", InlineKeyboardMarkup(rows))
+            "do mais antigo pro mais novo):"
+            + ("\n\n🕘 = de antes (histórico do bot): a duração é checada na hora, curto demais é pulado."
+               if any(r["dur"] is None for r in items) else ""), InlineKeyboardMarkup(rows))

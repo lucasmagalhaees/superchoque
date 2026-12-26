@@ -1078,7 +1078,7 @@ async def _job_series_tg(bot, p: dict, resumed: bool) -> None:
         await edit("♻️ O bot reiniciou no meio; retomando esse episódio…")
     try:
         text = await _series_add(bot, p["key"], p, edit)
-        await edit(text, disable_web_page_preview=True)
+        await edit(text or "⏭️ Curto demais pra série.", disable_web_page_preview=True)
     except Exception:
         log.exception("falha ao pôr vídeo na série %s", p.get("key"))
         await edit("❌ Não consegui pôr esse vídeo na série.")
@@ -1099,6 +1099,9 @@ async def _series_add(bot, key: str, item: dict, edit) -> str:
             shutil.move(tg_file.file_path, src)  # o servidor local já tem o arquivo: só move
         else:
             await tg_file.download_to_drive(src, read_timeout=1800)
+        mins = series_min_minutes(key)
+        if item.get("dur") is None and mins and probe_duration(src) < mins * 60:
+            return None  # veio do histórico (sem duração conhecida) e é curto demais
         return await ingest_video(key, src, workdir, item.get("title") or "", edit, unique=item.get("unique"))
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -1120,7 +1123,8 @@ async def _job_series_batch(bot, p: dict, resumed: bool) -> None:
             skipped += 1
         else:
             try:
-                await _series_add(bot, p["key"], item, edit)
+                if await _series_add(bot, p["key"], item, edit) is None:
+                    skipped += 1
             except Exception:
                 log.exception("falha num vídeo do lote da série")
                 skipped += 1
@@ -1157,6 +1161,46 @@ def recent_for(uid, key, limit: int = 10) -> list[dict]:
     out = [r for r in reversed(_state.get("recent", {}).get(str(uid), []))
            if r["dur"] >= min_s and not _find_dup(key, "src", r["unique"])]
     return out[:limit]
+
+
+def history_for(uid, key, limit: int = 15) -> list[dict]:
+    """Vídeos de ANTES da lista de recentes: o que tá no cache do bot (admin vê tudo que o bot baixou;
+    os outros, só o que salvaram no 🔖). Sem duração conhecida: o mínimo é checado na hora de adicionar."""
+    import hashlib
+
+    import downloader
+    import tools
+    from config import ADMIN_ID
+    if not downloader._cache:
+        downloader._cache_load()
+    if owner_of(key) == ADMIN_ID and int(uid) == ADMIN_ID:
+        allowed = None
+    else:
+        allowed = {(downloader.link_get(i["lid"]) or {}).get("url") for i in tools.saved_list(int(uid))}
+    known = {r["file_id"] for r in _state.get("recent", {}).get(str(uid), [])}
+    seen, out = set(), []
+    entries = list(downloader._cache.items())
+    for pos, (ck, entry) in enumerate(reversed(entries)):
+        url = ck.rsplit("|", 1)[0]
+        if url in seen or (allowed is not None and url not in allowed):
+            continue
+        seen.add(url)
+        ids = entry.get("ids") or []
+        title = series_title((entry.get("post") or {}).get("title"), None) or "Vídeo"
+        for i, fid in enumerate(ids):
+            unique = "h" + hashlib.sha1(fid.encode()).hexdigest()[:12]
+            if fid in known or _find_dup(key, "src", unique):
+                continue
+            out.append({"file_id": fid, "unique": unique, "dur": None, "size": 0,
+                        "title": f"{title} ({i + 1}/{len(ids)})" if len(ids) > 1 else title,
+                        "ts": len(entries) - pos + i / 100, "old": True})
+        if len(out) >= limit:
+            break
+    return out[:limit]
+
+
+def candidates(uid, key) -> list[dict]:
+    return recent_for(uid, key) + history_for(uid, key)
 
 
 def series_min_minutes(key) -> int:
