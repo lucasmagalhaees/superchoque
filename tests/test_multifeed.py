@@ -77,3 +77,17 @@ def test_recentes_filtra_por_duracao_e_ja_na_serie():
     assert [r["unique"] for r in podcast.recent_for(uid, s)] == ["u3"]
     text, kb = feedui.recent_page(uid, {"u3"})
     assert "✅ 30min · Live 3" in str(kb.inline_keyboard)
+
+
+def test_historico_do_cache_entra_na_lista():
+    import downloader
+    from config import ADMIN_ID
+    s = podcast.create_feed(ADMIN_ID, "Antigos", "series")
+    downloader._cache.clear()
+    downloader._cache["https://x.com/a/status/1|best"] = {"ids": ["FA"], "post": {"title": "Velho 1"}}
+    downloader._cache["https://x.com/a/status/2|best"] = {"ids": ["FB1", "FB2"], "post": {"title": "Velho 2"}}
+    h = podcast.history_for(ADMIN_ID, s)
+    assert [r["title"] for r in h] == ["Velho 2 (1/2)", "Velho 2 (2/2)", "Velho 1"]
+    assert all(r["dur"] is None for r in h)
+    assert sorted(h, key=lambda r: r["ts"])[0]["title"] == "Velho 1"  # mais antigo entra primeiro
+    assert podcast.history_for(4321, podcast.create_feed(4321, "X", "series")) == []  # outro usuário: só salvos
