@@ -64,6 +64,10 @@ def feed_page(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
             nav.append(_btn("▶️", f"epl:{page + 1}"))
         rows.append(nav)
     if series:
+        n_recent = len(podcast.recent_for(uid, k))
+        rows.append([_btn(f"➕ Pôr vídeos recentes ({n_recent})", "fd:r")])
+        rows.append([_btn(f"⏱️ Só vídeos ≥ {podcast.series_min_minutes(k)} min", "fd:mm"),
+                     _btn(f"🤖 Automático: {'✅' if podcast.series_auto(k) else '❌'}", "fd:au")])
         rows.append([_btn(f"➕ Nova temporada ({podcast.season(k) + 1})", "fd:se"),
                      _btn("✏️ Renomear série", "fd:rn")])
     elif "." in k:
@@ -360,6 +364,45 @@ async def on_feeds_button(update: Update, context: ContextTypes.DEFAULT_TYPE, da
         context.user_data["feed_name"] = "rename"
         await q.answer()
         await q.message.reply_text("✏️ Qual o novo nome? (ou “cancelar”)")
+    elif act == "r":  # lista de recentes pra marcar
+        context.user_data["pick"] = set()
+        await q.answer()
+        await _edit(q, recent_page(uid, set()))
+    elif act == "t":  # marca/desmarca
+        pick = context.user_data.setdefault("pick", set())
+        pick ^= {parts[2]}
+        await q.answer()
+        await _edit(q, recent_page(uid, pick))
+    elif act == "T":  # marcar todos
+        k = podcast.active_feed(uid)
+        context.user_data["pick"] = {r["unique"] for r in podcast.recent_for(uid, k)}
+        await q.answer()
+        await _edit(q, recent_page(uid, context.user_data["pick"]))
+    elif act == "go":
+        k = podcast.active_feed(uid)
+        pick = context.user_data.pop("pick", set())
+        items = [r for r in podcast.recent_for(uid, k) if r["unique"] in pick]
+        if not items:
+            await q.answer("Marca pelo menos um.")
+            return
+        await q.answer(f"📺 Adicionando {len(items)}…")
+        await _edit(q, feed_page(uid))
+        asyncio.get_running_loop().create_task(podcast.add_recent(context.bot, k, uid, items))
+    elif act == "mm":  # mínimo de duração: 0 → 5 → 10 → 20 → 0
+        k = podcast.active_feed(uid)
+        opts = [0, 5, 10, 20]
+        cur = podcast.series_min_minutes(k)
+        nxt = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else 5
+        podcast.set_series_opt(k, min_minutes=nxt)
+        await q.answer("⏱️ Qualquer duração" if not nxt else f"⏱️ Só vídeos com {nxt} min ou mais")
+        await _edit(q, feed_page(uid))
+    elif act == "au":
+        k = podcast.active_feed(uid)
+        on = not podcast.series_auto(k)
+        podcast.set_series_opt(k, auto=on)
+        await q.answer(f"🤖 Ligado: vídeo ≥ {podcast.series_min_minutes(k)} min que o bot te mandar entra sozinho"
+                       if on else "🤖 Desligado", show_alert=on)
+        await _edit(q, feed_page(uid))
     elif act == "se":
         k = podcast.active_feed(uid)
         if podcast.is_series(k):
@@ -378,3 +421,22 @@ async def on_feeds_button(update: Update, context: ContextTypes.DEFAULT_TYPE, da
         podcast.delete_feed(k)
         await q.answer(f"🗑️ “{name}” apagado")
         await _edit(q, feeds_page(uid))
+
+
+def recent_page(uid: int, pick: set) -> tuple[str, InlineKeyboardMarkup]:
+    k = podcast.active_feed(uid)
+    items = podcast.recent_for(uid, k)
+    mins = podcast.series_min_minutes(k)
+    if not items:
+        return (f"📺 Nenhum vídeo recente {'com ' + str(mins) + ' min ou mais ' if mins else ''}fora da série.\n\n"
+                "Os vídeos que o bot te mandar aparecem aqui.",
+                InlineKeyboardMarkup([[_btn("⬅️ Voltar", "epl:0")]]))
+    rows = []
+    for r in items:
+        mark = "✅" if r["unique"] in pick else "⬜"
+        rows.append([_btn(f"{mark} {int(r['dur'] // 60)}min · {r['title'][:40]}", f"fd:t:{r['unique']}")])
+    rows.append([_btn("☑️ Marcar todos", "fd:T"), _btn(f"➕ Adicionar ({len(pick)})", "fd:go")])
+    rows.append([_btn("⬅️ Voltar", "epl:0")])
+    return (f"📺 Últimos vídeos que o bot te mandou ({'≥ ' + str(mins) + ' min, ' if mins else ''}fora da série).\n"
+            f"Marca os que vão pra “{podcast.feed_name(k)}” (entram na temporada {podcast.season(k)}, "
+            "do mais antigo pro mais novo):", InlineKeyboardMarkup(rows))

@@ -1076,27 +1076,108 @@ async def _job_series_tg(bot, p: dict, resumed: bool) -> None:
             pass
     if resumed:
         await edit("♻️ O bot reiniciou no meio; retomando esse episódio…")
-    workdir = Path(tempfile.mkdtemp(prefix="pod_"))
-    src = workdir / "original.mp4"
     try:
-        free = shutil.disk_usage(MEDIA_DIR if MEDIA_DIR.exists() else DATA_DIR).free
-        if p.get("size") and free < p["size"] * 1.2:
-            await edit(f"💾 Sem espaço no volume pra esse episódio ({p['size'] / 2**30:.1f} GB). "
-                       "Apaga episódios antigos ou aumenta o volume.")
-            return
-        await edit("⏬ Pegando o vídeo…")
-        tg_file = await bot.get_file(p["file_id"], read_timeout=1800)
-        if LOCAL_API and tg_file.file_path and Path(tg_file.file_path).is_absolute():
-            shutil.move(tg_file.file_path, src)  # o servidor local já tem o arquivo: só move
-        else:
-            await tg_file.download_to_drive(src, read_timeout=1800)
-        text = await ingest_video(p["key"], src, workdir, p.get("title") or "", edit, unique=p.get("unique"))
+        text = await _series_add(bot, p["key"], p, edit)
         await edit(text, disable_web_page_preview=True)
     except Exception:
         log.exception("falha ao pôr vídeo na série %s", p.get("key"))
         await edit("❌ Não consegui pôr esse vídeo na série.")
+
+
+async def _series_add(bot, key: str, item: dict, edit) -> str:
+    """item: file_id, unique, size, title. Pega o arquivo do Telegram e vira episódio."""
+    workdir = Path(tempfile.mkdtemp(prefix="pod_"))
+    src = workdir / "original.mp4"
+    try:
+        free = shutil.disk_usage(MEDIA_DIR if MEDIA_DIR.exists() else DATA_DIR).free
+        if item.get("size") and free < item["size"] * 1.2:
+            return (f"💾 Sem espaço no volume pra esse episódio ({item['size'] / 2**30:.1f} GB). "
+                    "Apaga episódios antigos ou aumenta o volume.")
+        await edit("⏬ Pegando o vídeo…")
+        tg_file = await bot.get_file(item["file_id"], read_timeout=1800)
+        if LOCAL_API and tg_file.file_path and Path(tg_file.file_path).is_absolute():
+            shutil.move(tg_file.file_path, src)  # o servidor local já tem o arquivo: só move
+        else:
+            await tg_file.download_to_drive(src, read_timeout=1800)
+        return await ingest_video(key, src, workdir, item.get("title") or "", edit, unique=item.get("unique"))
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+async def _job_series_batch(bot, p: dict, resumed: bool) -> None:
+    """Vários vídeos recentes de uma vez, numa mensagem de progresso só."""
+    items = p["items"]
+    done, skipped = p.setdefault("done", 0), 0
+
+    async def edit(text, **kw):
+        try:
+            await bot.edit_message_text(f"📺 Adicionando {p['done'] + 1}/{len(items)} em “{feed_name(p['key'])}”\n"
+                                        f"{text}", chat_id=p["chat_id"], message_id=p["status_id"])
+        except Exception:
+            pass
+    for item in items[done:]:
+        if _find_dup(p["key"], "src", item.get("unique")):
+            skipped += 1
+        else:
+            try:
+                await _series_add(bot, p["key"], item, edit)
+            except Exception:
+                log.exception("falha num vídeo do lote da série")
+                skipped += 1
+        p["done"] += 1
+    added = len(items) - skipped
+    try:
+        await bot.edit_message_text(
+            f"✅ {added} episódio(s) em “{feed_name(p['key'])}”" + (f" ({skipped} pulado(s))" if skipped else "")
+            + f".\n\n🎧 {feed_url(p['key'])}", chat_id=p["chat_id"], message_id=p["status_id"],
+            disable_web_page_preview=True)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- vídeos recentes (pra pôr na série depois)
+RECENT_MAX = 40
+
+
+def remember_video(uid, video, title: str) -> None:
+    """Guarda os vídeos que o bot mandou pra pessoa (file_id do Telegram: não ocupa disco)."""
+    if not video:
+        return
+    lst = _state.setdefault("recent", {}).setdefault(str(uid), [])
+    lst[:] = [r for r in lst if r["unique"] != video.file_unique_id]
+    lst.append({"file_id": video.file_id, "unique": video.file_unique_id, "dur": video.duration or 0,
+                "size": video.file_size or 0, "title": series_title(title, None) or "Vídeo", "ts": time.time()})
+    del lst[:-RECENT_MAX]
+    _save()
+
+
+def recent_for(uid, key, limit: int = 10) -> list[dict]:
+    """Mais novos primeiro, só os que passam do mínimo da série e ainda não estão nela."""
+    min_s = series_min_minutes(key) * 60
+    out = [r for r in reversed(_state.get("recent", {}).get(str(uid), []))
+           if r["dur"] >= min_s and not _find_dup(key, "src", r["unique"])]
+    return out[:limit]
+
+
+def series_min_minutes(key) -> int:
+    return int(feed_meta(key).get("min_minutes", 5))
+
+
+def series_auto(key) -> bool:
+    return bool(feed_meta(key).get("auto"))
+
+
+def set_series_opt(key, **kw) -> None:
+    _state.setdefault("feeds", {}).setdefault(str(key), {}).update(kw)
+    _save()
+
+
+async def add_recent(bot, key: str, chat_id: int, items: list[dict]) -> None:
+    """Põe os vídeos escolhidos na série, do mais antigo pro mais novo (numeração na ordem)."""
+    items = sorted(items, key=lambda r: r["ts"])
+    status = await bot.send_message(chat_id, f"📺 Adicionando {len(items)} vídeo(s) em “{feed_name(key)}”…")
+    await jobq.run("series_batch", bot, {"key": key, "chat_id": chat_id, "status_id": status.message_id,
+                                         "items": items})
 
 
 async def queue_series_video(bot, uid: int, key: str, chat_id: int, media, caption: str | None,
@@ -1160,6 +1241,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 jobq.register("podcast_tg", _job_podcast_tg)
 jobq.register("optimize", _job_optimize)
 jobq.register("series_tg", _job_series_tg)
+jobq.register("series_batch", _job_series_batch)
 
 
 # ---------------------------------------------------------------- 📝 transcrição + resumo

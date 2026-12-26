@@ -19,7 +19,7 @@ _handlers: dict = {}       # kind -> async fn(bot, payload, resumed: bool)
 _running: set = set()      # tasks rodando agora (pro circuit breaker cancelar)
 # Fila de trabalho pesado: no máximo WORKERS ao mesmo tempo; o resto espera a vez (amortece rajadas).
 WORKERS = int(os.environ.get("QUEUE_WORKERS", "2"))
-HEAVY = {"video", "audio", "cut", "convert", "podcast_tg", "to_feed", "optimize"}
+HEAVY = {"video", "audio", "cut", "convert", "podcast_tg", "to_feed", "optimize", "series_tg", "series_batch"}
 _slots: asyncio.Semaphore | None = None
 _waiting = 0
 _loaded = False
