@@ -117,3 +117,18 @@ def test_pagina_assistir_e_miniatura(tmp_path):
     html = podcast.watch_html(s, podcast._token(s))
     assert "Temporada 1" in html and "Série &lt;Web&gt;" in html and "</script>\"" not in html
     assert f"/media/{podcast._token(s)}/{ep['file']}" in html
+
+
+def test_publico_pilha_de_espectadores():
+    s = podcast.create_feed(6500, "Pública", "series")
+    podcast.set_series_opt(s, public=True, max_viewers=3)
+    tok = podcast._token(s)
+    assert not podcast.single_device(s)
+    t = 1000.0
+    assert all(podcast.admit(s, tok, d, t) for d in ("a", "b", "c"))
+    assert not podcast.admit(s, tok, "d", t + 1)        # 4º chegou com a pilha cheia: ele sai
+    assert podcast.admit(s, tok, "b", t + 2)            # quem já tava continua
+    assert podcast.viewers_now(tok, t + 2) == 3
+    assert podcast.admit(s, tok, "d", t + 200)          # depois que os outros saíram (sem ping), entra
+    podcast.set_series_opt(s, max_viewers=0)
+    assert 1 <= podcast.max_viewers(s) <= 10            # automático

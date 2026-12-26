@@ -104,6 +104,8 @@ def set_ttl_days(uid, days: float) -> None:
 
 
 def single_device(uid) -> bool:
+    if is_public(uid):
+        return False  # público: quem limita é a "pilha" de espectadores
     default = _state.get("settings", {}).get("single_device", False)
     us = _state.get("user_settings", {})
     own = us.get(str(owner_of(uid)), {}).get("single_device", default)
@@ -650,6 +652,54 @@ async def http_feed(request: web.Request) -> web.Response:
 
 # token -> {"ip": ..., "seen": ts}  (memória; reinício zera)
 _active: dict[str, dict] = {}
+
+# ---------------------------------------------------------------- 🌍 feed público com limite de espectadores
+# Pilha (LIFO): cabem N ao mesmo tempo. Quem chega com a pilha cheia é o último a entrar,
+# então é o primeiro a sair: fica de fora até vagar. Quem já estava assistindo não é derrubado.
+VIEW_IDLE = 90             # s sem tocar/sem ping = saiu (vaga liberada)
+VIEW_BUDGET_MBPS = float(os.environ.get("VIEW_BUDGET_MBPS", "15"))  # banda que a máquina aguenta servir
+_viewers: dict[str, dict[str, float]] = {}  # token -> {aparelho: visto por último} (ordem de chegada)
+
+
+def is_public(key) -> bool:
+    return bool(feed_meta(key).get("public"))
+
+
+def auto_viewers(key) -> int:
+    """Quantos cabem ao mesmo tempo pelo peso dos episódios (bitrate médio) e a banda da máquina."""
+    eps = [e for e in _state["episodes"].get(str(key), []) if e.get("duration")]
+    if not eps:
+        return 3
+    mbps = sum(e["size"] * 8 / e["duration"] for e in eps) / len(eps) / 1e6
+    return max(1, min(10, int(VIEW_BUDGET_MBPS / max(mbps, 0.1))))
+
+
+def max_viewers(key) -> int:
+    v = feed_meta(key).get("max_viewers")
+    return auto_viewers(key) if not v else int(v)
+
+
+def viewers_now(token: str, now: float | None = None) -> int:
+    now = now or time.time()
+    stack = _viewers.get(token, {})
+    for dev in [d for d, seen in stack.items() if now - seen > VIEW_IDLE]:
+        stack.pop(dev)
+    return len(stack)
+
+
+def admit(key, token: str, device: str, now: float | None = None) -> bool:
+    """True = pode assistir. Já tá na pilha: renova. Tem vaga: empilha. Cheia: o recém-chegado sai."""
+    now = now or time.time()
+    viewers_now(token, now)
+    stack = _viewers.setdefault(token, {})
+    if device in stack or len(stack) < max_viewers(key):
+        stack[device] = now
+        return True
+    return False
+
+
+def _device_id(request) -> str:
+    return request.cookies.get("sv") or f"{_client_ip(request)}|{request.headers.get('User-Agent', '')[:80]}"
 _last_share_alert: dict[str, float] = {}
 _tg_app = None  # Application do bot, pra mandar alerta pro admin
 
@@ -689,6 +739,8 @@ async def http_media(request: web.Request) -> web.StreamResponse:
     ua = request.headers.get("User-Agent", "")
     log.info("media %s uid=%s ip=%s range=%s ua=%s", fname, uid, ip,
              request.headers.get("Range", "-"), ua[:60])
+    if is_public(uid) and not admit(uid, token, _device_id(request), now):
+        raise web.HTTPTooManyRequests(text="Lotado: tem gente demais assistindo agora. Tenta daqui a pouco.")
     if single_device(uid):
         # "aparelho" = app/sistema (User-Agent). Assim o mesmo celular trocando de IPv4 pra IPv6
         # ou de Wi-Fi pra 4G não é barrado; outro aparelho/app no mesmo período é.
@@ -796,6 +848,8 @@ document.querySelectorAll('.ep').forEach(b=>b.classList.toggle('on',+b.dataset.i
 try{{localStorage.setItem('last-{h(token)}',String(i))}}catch(e){{}}window.scrollTo({{top:0,behavior:'smooth'}});}}
 document.querySelectorAll('.ep').forEach(b=>b.onclick=()=>play(+b.dataset.i));
 p.addEventListener('ended',()=>{{if({'true' if series else 'false'})play(cur+1)}});
+setInterval(()=>fetch(location.pathname+'/ping',{{method:'POST'}}).then(r=>{{if(r.status==429){{p.pause();
+now.style.display='block';now.textContent='📺 Lotado agora: tenta de novo daqui a pouco.'}}}}).catch(()=>{{}}),30000);
 </script></body></html>"""
 
 
@@ -804,8 +858,29 @@ async def http_watch(request: web.Request) -> web.StreamResponse:
     key = _uid_by_token(token)
     if not key:
         raise web.HTTPNotFound()
-    return web.Response(text=watch_html(key, token), content_type="text/html",
-                        headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex"})
+    dev = request.cookies.get("sv") or uuid.uuid4().hex
+    if is_public(key) and not admit(key, token, dev):
+        resp = web.Response(status=429, content_type="text/html", text=(
+            "<!DOCTYPE html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+            "<meta http-equiv=refresh content=30><body style='font:16px system-ui;background:#0f1115;color:#eee;"
+            f"padding:24px'><h2>📺 Lotado</h2><p>{max_viewers(key)} pessoa(s) já estão assistindo, que é o máximo "
+            "ao mesmo tempo. Essa página tenta de novo sozinha a cada 30 s.</p>"))
+    else:
+        resp = web.Response(text=watch_html(key, token), content_type="text/html",
+                            headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex"})
+    resp.set_cookie("sv", dev, max_age=86400 * 30, httponly=True, samesite="Lax")
+    return resp
+
+
+async def http_ping(request: web.Request) -> web.StreamResponse:
+    """A página aberta avisa que a pessoa ainda tá aí (segura a vaga)."""
+    token = request.match_info["token"]
+    key = _uid_by_token(token)
+    if not key:
+        raise web.HTTPNotFound()
+    ok = not is_public(key) or admit(key, token, _device_id(request))
+    return web.json_response({"ok": ok, "now": viewers_now(token), "max": max_viewers(key)},
+                             status=200 if ok else 429)
 
 
 # ---------------------------------------------------------------- capa = foto do bot
@@ -971,6 +1046,7 @@ async def start_server(_app=None) -> None:
         web.get("/feed/{token}.xml", http_feed),
         web.get("/media/{token}/{fname}", http_media),
         web.get("/v/{token}", http_watch),
+        web.post("/v/{token}/ping", http_ping),
         web.get("/thumb/{token}/{ep_id}.jpg", http_thumb),
         web.get("/health", http_health),
         web.get("/cover.jpg", http_cover),
