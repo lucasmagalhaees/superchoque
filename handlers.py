@@ -199,6 +199,8 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if await feedui.on_feed_name_text(update, context):
         return
+    if await feedui.on_cut_text(update, context):
+        return
     if await feedui.on_rename_text(update, context):
         return
     if await feedui.on_ask_text(update, context):

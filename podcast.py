@@ -1330,6 +1330,105 @@ async def dedupe(key, edit=None) -> list[dict]:
     return removed
 
 
+_SE_TAG = re.compile(r"^T\d+E\d+\s*·\s*")
+
+
+def move_episode(src_key, eid: str, dst_key) -> dict | None:
+    """Move o episódio (arquivo, miniatura, transcrição) pra outro feed da mesma pessoa.
+    Pra série: entra na temporada atual como o próximo episódio. Saindo de série: perde o T1E1."""
+    src_key, dst_key = str(src_key), str(dst_key)
+    eps = _state["episodes"].get(src_key, [])
+    ep = next((e for e in eps if e["id"] == eid), None)
+    if not ep or src_key == dst_key:
+        return None
+    (MEDIA_DIR / dst_key).mkdir(parents=True, exist_ok=True)
+    for name in (ep["file"], f"{eid}.jpg", f"{eid}.txt"):
+        src = MEDIA_DIR / src_key / name
+        if src.exists():
+            shutil.move(str(src), MEDIA_DIR / dst_key / name)
+    eps.remove(ep)
+    title = _SE_TAG.sub("", ep["title"])
+    if is_series(dst_key):
+        s = season(dst_key)
+        n = next_episode_number(dst_key, s)
+        ep.update(season=s, episode=n, title=f"T{s}E{n} · {title}"[:200], pinned=False)
+    else:
+        ep.pop("season", None)
+        ep.pop("episode", None)
+        ep["title"] = title
+        ep["pinned"] = True  # veio de outro lugar: não some pelo prazo sem você querer
+    _state["episodes"].setdefault(dst_key, []).append(ep)
+    if is_series(src_key):
+        renumber(src_key)
+    _save()
+    return ep
+
+
+def _refresh_file(key: str, ep: dict, path: Path) -> None:
+    ep["size"] = path.stat().st_size
+    ep["duration"] = int(probe_duration(path))
+    ep["sha"] = _sha256(path)
+    ep.pop("vfp", None)
+    (MEDIA_DIR / key / f"{ep['id']}.jpg").unlink(missing_ok=True)  # miniatura nova na próxima vez
+
+
+def trim_episode(key, eid: str, start: float, end: float, cb=None) -> dict:
+    """Deixa só o trecho start–end (sem recomprimir: corta no keyframe mais próximo, é instantâneo)."""
+    from progress import ffmpeg_run
+    key = str(key)
+    ep = get_episode(key, eid)
+    src = MEDIA_DIR / key / ep["file"]
+    tmp = src.with_name(f"{eid}.cut{src.suffix}")
+    ffmpeg_run(["ffmpeg", "-v", "error", "-y", "-ss", f"{start:.3f}", "-i", str(src), "-t", f"{end - start:.3f}",
+                "-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(tmp)],
+               end - start, cb)
+    os.replace(tmp, src)
+    _refresh_file(key, ep, src)
+    _save()
+    return ep
+
+
+def split_episode(key, eid: str, minutes: float, cb=None) -> list[dict]:
+    """Divide em partes de N minutos (sem recomprimir). Na série, as partes viram episódios seguidos."""
+    from progress import ffmpeg_run
+    key = str(key)
+    ep = get_episode(key, eid)
+    src = MEDIA_DIR / key / ep["file"]
+    dur = probe_duration(src)
+    outdir = MEDIA_DIR / key / f"{eid}_split"
+    shutil.rmtree(outdir, ignore_errors=True)
+    outdir.mkdir()
+    ffmpeg_run(["ffmpeg", "-v", "error", "-y", "-i", str(src), "-map", "0", "-c", "copy", "-f", "segment",
+                "-segment_time", f"{minutes * 60:.2f}", "-reset_timestamps", "1",
+                "-segment_format_options", "movflags=+faststart", str(outdir / f"p%03d{src.suffix}")], dur, cb)
+    parts = sorted(outdir.glob("p*"))
+    if len(parts) < 2:
+        shutil.rmtree(outdir, ignore_errors=True)
+        return [ep]
+    eps = _state["episodes"][key]
+    pos = eps.index(ep)
+    base = _SE_TAG.sub("", ep["title"])
+    new = []
+    for i, p in enumerate(parts, 1):
+        nid = uuid.uuid4().hex[:12]
+        dest = MEDIA_DIR / key / f"{nid}{src.suffix}"
+        os.replace(p, dest)
+        e = {k: v for k, v in ep.items() if k not in ("vfp", "summary", "src")}
+        e.update(id=nid, file=dest.name, title=f"{base} ({i}/{len(parts)})", ts=ep["ts"] + i / 1000)
+        if is_series(key):
+            e["episode"] = ep.get("episode", 0) + i / 100  # fica entre o original e o próximo; renumera abaixo
+            e["title"] = f"T{ep.get('season', 1)}E0 · {e['title']}"
+        _refresh_file(key, e, dest)
+        new.append(e)
+    shutil.rmtree(outdir, ignore_errors=True)
+    eps[pos:pos + 1] = new
+    _delete_episode(key, ep)
+    if is_series(key):
+        renumber(key)
+    _save()
+    return new
+
+
 def renumber(key) -> None:
     """E1, E2, E3… de novo em cada temporada, na ordem atual (e o título acompanha)."""
     by_season: dict[int, list] = {}

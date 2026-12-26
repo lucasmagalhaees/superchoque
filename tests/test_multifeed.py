@@ -200,3 +200,39 @@ def test_derrubar_quem_ta_assistindo():
     assert podcast.kick(s) == 2 and podcast.watching(s, t + 3) == []
     text, kb = feedui.watching_page(6700)
     assert "Ninguém" in text
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="sem ffmpeg")
+def test_mover_cortar_e_dividir(tmp_path):
+    uid = 6800
+    s = podcast.create_feed(uid, "Origem", "series")
+    d = podcast.create_feed(uid, "Destino", "series")
+    podcast.set_active(uid, s)
+    f = tmp_path / "v.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:d=20",
+                    "-c:v", "libx264", "-g", "25", "-preset", "ultrafast", str(f)], check=True)
+
+    async def edit(*a, **k):
+        pass
+
+    def add(name):
+        w = tmp_path / name
+        w.mkdir()
+        asyncio.run(podcast.ingest_video(s, f, w, name, edit))
+    add("a")
+    eps = podcast._state["episodes"][s]
+    eid = eps[0]["id"]
+    # dividir em partes de 5 s → 4 episódios seguidos
+    new = podcast.split_episode(s, eid, 5 / 60)
+    assert len(new) >= 3 and [e["episode"] for e in podcast._state["episodes"][s]] == list(range(1, len(new) + 1))
+    assert all((podcast.MEDIA_DIR / s / e["file"]).exists() for e in new)
+    # cortar um trecho
+    e = podcast.trim_episode(s, new[0]["id"], 1, 3)
+    assert 1 <= e["duration"] <= 4
+    # mover pra outra série: entra como T1E1 lá e a origem renumera
+    moved = podcast.move_episode(s, new[1]["id"], d)
+    assert moved["title"].startswith("T1E1 · ") and (podcast.MEDIA_DIR / d / moved["file"]).exists()
+    assert [x["episode"] for x in podcast._state["episodes"][s]] == list(range(1, len(new)))
+    # mover pro feed principal: perde o T1E1 e fica fixado
+    back = podcast.move_episode(d, moved["id"], str(uid))
+    assert not back["title"].startswith("T1E") and back["pinned"] and "season" not in back
