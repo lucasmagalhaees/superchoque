@@ -89,8 +89,12 @@ def _us(uid) -> dict:
 
 
 def ttl_days(uid) -> float:
+    if is_series(uid):
+        return 0.0  # série não some
     default = _state.get("settings", {}).get("ttl_days", DEFAULT_TTL)
-    return float(_state.get("user_settings", {}).get(str(uid), {}).get("ttl_days", default))
+    us = _state.get("user_settings", {})
+    own = us.get(str(owner_of(uid)), {}).get("ttl_days", default)  # feed extra herda do dono
+    return float(us.get(str(uid), {}).get("ttl_days", own))
 
 
 def set_ttl_days(uid, days: float) -> None:
@@ -101,13 +105,106 @@ def set_ttl_days(uid, days: float) -> None:
 
 def single_device(uid) -> bool:
     default = _state.get("settings", {}).get("single_device", False)
-    return bool(_state.get("user_settings", {}).get(str(uid), {}).get("single_device", default))
+    us = _state.get("user_settings", {})
+    own = us.get(str(owner_of(uid)), {}).get("single_device", default)
+    return bool(us.get(str(uid), {}).get("single_device", own))
 
 
 def toggle_single_device(uid) -> bool:
     _us(uid)["single_device"] = not single_device(uid)
     _save()
     return single_device(uid)
+
+
+# ---------------------------------------------------------------- vários feeds por pessoa
+# Chave do feed: "<uid>" = feed principal (o de sempre); "<uid>.<id>" = feeds extras.
+# _state["feeds"][chave] = {"name", "kind": "podcast"|"series", "season", "created"}
+# _state["active"][uid] = chave do feed onde caem os áudios/vídeos que a pessoa manda.
+SERIES_MAX_EPISODES = int(os.environ.get("SERIES_MAX_EPISODES", "500"))
+
+
+def owner_of(key) -> int:
+    return int(str(key).split(".", 1)[0])
+
+
+def feed_meta(key) -> dict:
+    return _state.setdefault("feeds", {}).get(str(key), {})
+
+
+def is_series(key) -> bool:
+    return feed_meta(key).get("kind") == "series"
+
+
+def feed_name(key) -> str:
+    name = feed_meta(key).get("name")
+    if name:
+        return name
+    owner = _state.get("owners", {}).get(str(owner_of(key)))
+    return f"Feed de {owner}" if owner else "Meu feed"
+
+
+def user_feeds(uid) -> list[str]:
+    """Principal primeiro, depois os extras na ordem de criação."""
+    uid = str(uid)
+    extra = sorted((k for k in _state.setdefault("feeds", {}) if k.startswith(uid + ".")),
+                   key=lambda k: _state["feeds"][k].get("created", 0))
+    return [uid] + extra
+
+
+def create_feed(uid, name: str, kind: str = "podcast") -> str:
+    key = f"{uid}.{uuid.uuid4().hex[:6]}"
+    _state.setdefault("feeds", {})[key] = {"name": name.strip()[:80], "kind": kind, "season": 1,
+                                           "created": time.time()}
+    _state.setdefault("active", {})[str(uid)] = key
+    _save()
+    return key
+
+
+def rename_feed(key, name: str) -> None:
+    _state.setdefault("feeds", {}).setdefault(str(key), {})["name"] = name.strip()[:80]
+    _save()
+
+
+def delete_feed(key) -> bool:
+    key = str(key)
+    if "." not in key:  # o principal não apaga (só limpa)
+        return False
+    clear_feed(key)
+    _state.get("feeds", {}).pop(key, None)
+    _state["tokens"].pop(key, None)
+    _state.get("user_settings", {}).pop(key, None)
+    shutil.rmtree(MEDIA_DIR / key, ignore_errors=True)
+    (USER_COVERS_DIR / f"{key}.jpg").unlink(missing_ok=True)
+    act = _state.setdefault("active", {})
+    if act.get(str(owner_of(key))) == key:
+        act.pop(str(owner_of(key)))
+    _save()
+    return True
+
+
+def active_feed(uid) -> str:
+    key = _state.get("active", {}).get(str(uid))
+    return key if key and key in user_feeds(uid) else str(uid)
+
+
+def set_active(uid, key) -> None:
+    if str(key) in user_feeds(uid):
+        _state.setdefault("active", {})[str(uid)] = str(key)
+        _save()
+
+
+def season(key) -> int:
+    return int(feed_meta(key).get("season", 1))
+
+
+def set_season(key, n: int) -> None:
+    _state.setdefault("feeds", {}).setdefault(str(key), {})["season"] = max(1, int(n))
+    _save()
+
+
+def next_episode_number(key, s: int) -> int:
+    return 1 + max((e.get("episode", 0) for e in _state["episodes"].get(str(key), []) if e.get("season") == s),
+                   default=0)
 
 
 def feed_info(uid) -> dict:
@@ -344,6 +441,9 @@ async def on_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
+    key = active_feed(uid)
+    if is_series(key):  # série é de vídeo: áudio cai no feed principal
+        key = uid
     mime = getattr(media, "mime_type", None) or "audio/mpeg"
     name = getattr(media, "file_name", None) or ""
     ext = EXT_BY_MIME.get(mime) or (name.rsplit(".", 1)[-1].lower() if "." in name else "mp3")
@@ -352,13 +452,13 @@ async def on_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     # repetido? 1º pelo id único do arquivo no Telegram (pega encaminhamento), sem nem baixar
     unique = getattr(media, "file_unique_id", None)
-    dup = unique and _find_dup(uid, "src", unique)
+    dup = unique and _find_dup(key, "src", unique)
     if dup:
         await msg.reply_text(_dup_msg(dup))
         return
 
     status = await msg.reply_text("🎧 Baixando…")
-    payload = {"uid": uid, "chat_id": msg.chat_id, "status_id": status.message_id, "file_id": media.file_id,
+    payload = {"uid": key, "chat_id": msg.chat_id, "status_id": status.message_id, "file_id": media.file_id,
                "unique": unique, "ext": ext, "mime": mime, "name": name, "caption": msg.caption,
                "tg_title": getattr(media, "title", None), "duration": getattr(media, "duration", 0) or 0}
     await jobq.run("podcast_tg", context.bot, payload)
@@ -435,17 +535,18 @@ async def ingest(uid: str, src: Path, workdir: Path, ext: str, mime: str, title:
             "src": unique, "sha": sha,  # pra detectar repetido
             "opt": FEED_BITRATE != "0",
         })
-    stats.record(int(uid), "audio", sum(e["size"] for e in eps[-total:]))
+    stats.record(owner_of(uid), "audio", sum(e["size"] for e in eps[-total:]))
     new_ids = [e["id"] for e in eps[-total:]]
     prune(uid)
     _save()
     schedule_summaries(uid, new_ids)
 
-    text = f"✅ “{title[:80]}” tá no seu feed ({_ttl_txt(uid)})."
+    where = "no seu feed" if "." not in uid else f"em “{feed_name(uid)}”"
+    text = f"✅ “{title[:80]}” tá {where} ({_ttl_txt(uid)})."
     if total > 1:
-        text = f"✅ “{title[:80]}” entrou no feed em {total} partes de ~{part_minutes():g} min ({_ttl_txt(uid)})."
+        text = f"✅ “{title[:80]}” entrou {where} em {total} partes de ~{part_minutes():g} min ({_ttl_txt(uid)})."
     # link do feed sempre junto
-    text += f"\n\n🎧 Seu feed: {feed_url(int(uid))}"
+    text += f"\n\n🎧 {feed_name(uid)}: {feed_url(uid)}"
     if len(eps) == total:  # primeira vez: explica como assinar
         text += ("\n\nAdiciona esse link no app de podcast (uma vez só). Overcast/Pocket Casts: "
                  "“adicionar por URL”. Apple Podcasts: Biblioteca → … → Seguir por URL.")
@@ -469,8 +570,8 @@ async def cmd_feed_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 def _cover_tag(uid: str, token: str, title: str) -> str:
     """Capa do feed: foto do Telegram da pessoa; se não tiver (ou for privada), a foto do bot."""
-    ucov = USER_COVERS_DIR / f"{uid}.jpg"
-    if ucov.exists():
+    ucov = cover_path(uid)
+    if ucov:
         url = f"{PUBLIC_URL}/cover/{token}.jpg?v={int(ucov.stat().st_mtime)}"
     elif COVER_FILE.exists():
         url = f"{PUBLIC_URL}/cover.jpg?v={_cover_version}"
@@ -490,7 +591,8 @@ def _summary_text(ep: dict) -> str:
 
 
 def _rss(uid: str, token: str, owner: str) -> str:
-    title = f"Feed de {owner}" if owner else "Meu feed"
+    title = feed_name(uid)
+    series = is_series(uid)
     items = []
     for ep in reversed(_state["episodes"].get(uid, [])):
         url = f"{PUBLIC_URL}/media/{token}/{ep['file']}"
@@ -503,6 +605,8 @@ def _rss(uid: str, token: str, owner: str) -> str:
             f"<pubDate>{pub}</pubDate>"
             f"<enclosure url=\"{escape(url)}\" length=\"{ep['size']}\" type=\"{ep['mime']}\"/>"
             + (f"<itunes:duration>{dur}</itunes:duration>" if dur else "")
+            + (f"<itunes:season>{ep['season']}</itunes:season><itunes:episode>{ep['episode']}</itunes:episode>"
+               "<itunes:episodeType>full</itunes:episodeType>" if series and ep.get("episode") else "")
             + (f"<description>{escape(_summary_text(ep))}</description>"
                f"<itunes:summary>{escape(_summary_text(ep))}</itunes:summary>" if ep.get("summary") else "")
             + "</item>"
@@ -513,7 +617,10 @@ def _rss(uid: str, token: str, owner: str) -> str:
         "<channel>"
         f"<title>{escape(title)}</title>"
         f"<link>{escape(PUBLIC_URL)}</link>"
-        f"<description>Áudios que {escape(owner)} mandou pro bot no Telegram (feed privado).</description>"
+        + (f"<description>Série “{escape(title)}” (feed privado).</description><itunes:type>serial</itunes:type>"
+           if series else
+           f"<description>Áudios que {escape(owner)} mandou pro bot no Telegram (feed privado).</description>")
+        +
         "<language>pt-br</language>"
         f"<itunes:author>{escape(owner)}</itunes:author>"
         + _cover_tag(uid, token, title)
@@ -530,7 +637,7 @@ async def http_feed(request: web.Request) -> web.Response:
     if not uid:
         raise web.HTTPNotFound()
     return web.Response(
-        text=_rss(uid, token, _state.get("owners", {}).get(uid) or ""),
+        text=_rss(uid, token, _state.get("owners", {}).get(str(owner_of(uid))) or ""),
         content_type="application/rss+xml", charset="utf-8",
     )
 
@@ -556,7 +663,7 @@ async def _alert_share(uid: str, ip_old: str, ip_new: str) -> None:
     try:
         await _tg_app.bot.send_message(
             admin,
-            f"🔒 Feed usado em 2 lugares ao mesmo tempo\n👤 {names.get(int(uid), uid)}\n"
+            f"🔒 Feed usado em 2 lugares ao mesmo tempo\n👤 {names.get(owner_of(uid), uid)}\n"
             f"IP em uso: {ip_old}\nBarrado: {ip_new}\n\n"
             "Pode ser link compartilhado (ou só o celular trocando de Wi-Fi pra 4G).",
         )
@@ -582,7 +689,7 @@ async def http_media(request: web.Request) -> web.StreamResponse:
         device = ua or ip
         cur = _active.get(token)
         if cur and cur["device"] != device and now - cur["seen"] < LOCK_MINUTES * 60:
-            stats.record_blocked(int(uid))
+            stats.record_blocked(owner_of(uid))
             await _alert_share(uid, cur["ip"], ip)
             raise web.HTTPForbidden(text="Esse feed já está em uso em outro dispositivo.")
         _active[token] = {"device": device, "ip": ip, "seen": now}
@@ -596,7 +703,7 @@ async def http_media(request: web.Request) -> web.StreamResponse:
             served = -start if start < 0 else max(0, stop - start)
         except ValueError:
             served = size
-        stats.record_served(int(uid), served)
+        stats.record_served(owner_of(uid), served)
     # FileResponse já trata Range (os apps de podcast pulam pro meio do arquivo)
     return web.FileResponse(MEDIA_DIR / uid / fname, headers={"Content-Type": ep["mime"]})
 
@@ -653,10 +760,18 @@ async def refresh_user_cover(uid) -> bool:
         return False
 
 
+def cover_path(key) -> Path | None:
+    """Capa própria do feed (série com foto) > foto do Telegram do dono > nenhuma (usa a do bot)."""
+    for p in (USER_COVERS_DIR / f"{key}.jpg", USER_COVERS_DIR / f"{owner_of(key)}.jpg"):
+        if p.exists():
+            return p
+    return None
+
+
 async def http_user_cover(request: web.Request) -> web.StreamResponse:
     uid = _uid_by_token(request.match_info["token"])
-    path = USER_COVERS_DIR / f"{uid}.jpg" if uid else None
-    if not path or not path.exists():
+    path = cover_path(uid) if uid else None
+    if not path:
         raise web.HTTPNotFound()
     return web.FileResponse(path, headers={"Content-Type": "image/jpeg", "Cache-Control": "max-age=86400"})
 
@@ -773,7 +888,7 @@ async def start_server(_app=None) -> None:
 def reset_token(uid) -> str:
     _state["tokens"].pop(str(uid), None)
     _save()
-    return feed_url(int(uid))
+    return feed_url(uid)
 
 
 def clear_feed(uid) -> int:
@@ -838,7 +953,8 @@ async def optimize_existing(uid, edit=None) -> tuple[int, int]:
 def prune(uid) -> None:
     """Passou do limite: sai o mais antigo que não estiver fixado."""
     eps = _state["episodes"].get(str(uid), [])
-    while len(eps) > MAX_EPISODES:
+    limit = SERIES_MAX_EPISODES if is_series(uid) else MAX_EPISODES
+    while len(eps) > limit:
         victim = next((e for e in eps if not e.get("pinned")), None)
         if not victim:
             break
@@ -907,8 +1023,143 @@ async def _job_optimize(bot, p: dict, resumed: bool) -> None:
     await bot.send_message(p["chat_id"], "✅ Otimização terminou.")
 
 
+# ---------------------------------------------------------------- 📺 séries (feed de vídeo com temporadas)
+
+_EP_PREFIX = re.compile(r"^\s*🎞️\s*Epis[oó]dio\s*\d+/\d+\s*")
+
+
+def series_title(caption: str | None, name: str | None) -> str:
+    """Título do episódio: 1ª linha da legenda (sem o "🎞️ Episódio 2/6") ou o nome do arquivo."""
+    cap = _EP_PREFIX.sub("", caption or "").strip()
+    if cap:
+        return cap.split("\n")[0].strip()[:150]
+    return _clean_filename(name) if name else ""
+
+
+async def ingest_video(key: str, src: Path, workdir: Path, title: str, edit, unique: str | None = None) -> str:
+    """Põe um vídeo na série (temporada atual, próximo número). Sem recomprimir: só ajusta pra tocar rápido."""
+    key = str(key)
+    sha = await asyncio.to_thread(_sha256, src)
+    dup = _find_dup(key, "sha", sha)
+    if dup:
+        return _dup_msg(dup)
+    await edit("📺 Preparando o episódio…")
+    out = workdir / "fast.mp4"
+    proc = await asyncio.to_thread(subprocess.run, ["ffmpeg", "-v", "error", "-y", "-i", str(src), "-map", "0",
+                                   "-c", "copy", "-movflags", "+faststart", str(out)], capture_output=True)
+    if proc.returncode != 0 or not out.exists():
+        out = src  # formato estranho: vai como veio
+    s = season(key)
+    n = next_episode_number(key, s)
+    ep_id = uuid.uuid4().hex[:12]
+    dest = MEDIA_DIR / key / f"{ep_id}.mp4"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(out), dest)
+    title = title or f"Episódio {n}"
+    eps = _state["episodes"].setdefault(key, [])
+    eps.append({"id": ep_id, "title": f"T{s}E{n} · {title}"[:200], "file": dest.name, "mime": "video/mp4",
+                "size": dest.stat().st_size, "duration": int(await asyncio.to_thread(probe_duration, dest)),
+                "ts": time.time(), "src": unique, "sha": sha, "opt": True, "season": s, "episode": n})
+    stats.record(owner_of(key), "audio", dest.stat().st_size)
+    prune(key)
+    _save()
+    return (f"📺 “{feed_name(key)}” · T{s}E{n}: {title[:80]}\n\n🎧 {feed_url(key)}\n\n"
+            "Próximo vídeo que você mandar vira o episódio seguinte. Nova temporada: /temporada")
+
+
+async def _job_series_tg(bot, p: dict, resumed: bool) -> None:
+    """Baixa o vídeo do Telegram (mandado pra cá ou o próprio vídeo do bot) e põe na série."""
+    async def edit(text, **kw):
+        try:
+            await bot.edit_message_text(text, chat_id=p["chat_id"], message_id=p["status_id"], **kw)
+        except Exception:
+            pass
+    if resumed:
+        await edit("♻️ O bot reiniciou no meio; retomando esse episódio…")
+    workdir = Path(tempfile.mkdtemp(prefix="pod_"))
+    src = workdir / "original.mp4"
+    try:
+        free = shutil.disk_usage(MEDIA_DIR if MEDIA_DIR.exists() else DATA_DIR).free
+        if p.get("size") and free < p["size"] * 1.2:
+            await edit(f"💾 Sem espaço no volume pra esse episódio ({p['size'] / 2**30:.1f} GB). "
+                       "Apaga episódios antigos ou aumenta o volume.")
+            return
+        await edit("⏬ Pegando o vídeo…")
+        tg_file = await bot.get_file(p["file_id"], read_timeout=1800)
+        if LOCAL_API and tg_file.file_path and Path(tg_file.file_path).is_absolute():
+            shutil.move(tg_file.file_path, src)  # o servidor local já tem o arquivo: só move
+        else:
+            await tg_file.download_to_drive(src, read_timeout=1800)
+        text = await ingest_video(p["key"], src, workdir, p.get("title") or "", edit, unique=p.get("unique"))
+        await edit(text, disable_web_page_preview=True)
+    except Exception:
+        log.exception("falha ao pôr vídeo na série %s", p.get("key"))
+        await edit("❌ Não consegui pôr esse vídeo na série.")
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+async def queue_series_video(bot, uid: int, key: str, chat_id: int, media, caption: str | None,
+                             reply_to: int | None = None) -> None:
+    unique = getattr(media, "file_unique_id", None)
+    dup = unique and _find_dup(key, "src", unique)
+    if dup:
+        await bot.send_message(chat_id, _dup_msg(dup), reply_to_message_id=reply_to)
+        return
+    status = await bot.send_message(chat_id, f"📺 Indo pra “{feed_name(key)}”…", reply_to_message_id=reply_to)
+    await jobq.run("series_tg", bot, {
+        "key": key, "chat_id": chat_id, "status_id": status.message_id, "file_id": media.file_id,
+        "unique": unique, "size": getattr(media, "file_size", 0) or 0,
+        "title": series_title(caption, getattr(media, "file_name", None))})
+
+
+async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Vídeo mandado no privado: se o feed ativo é uma série, vira episódio. Senão segue o fluxo normal."""
+    import users
+    msg, uid = update.message, update.effective_user.id
+    key = active_feed(uid)
+    if not is_series(key):
+        if msg.caption:  # pode ter link na legenda
+            import handlers
+            await handlers.handle(update, context)
+        else:
+            await msg.reply_text("📺 Pra guardar vídeos num feed, cria uma série em /meusfeeds e deixa ela ativa.")
+        return
+    if not users.can(uid, "audio"):
+        await msg.reply_text("🔒 Você não tem permissão de feed.")
+        return
+    blocked = users.quota_block(uid)
+    if blocked:
+        await msg.reply_text(blocked)
+        return
+    media = msg.video or msg.document
+    if media.file_size and media.file_size > MAX_DOWNLOAD:
+        await msg.reply_text(f"😕 Esse vídeo passa do limite de {MAX_DOWNLOAD // 2**20} MB.")
+        return
+    await queue_series_video(context.bot, uid, key, msg.chat_id, media, msg.caption, msg.message_id)
+
+
+async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Foto no privado = capa do feed ativo."""
+    import users
+    uid = update.effective_user.id
+    if update.message.caption:  # foto com legenda: pode ser link, segue o fluxo normal
+        import handlers
+        await handlers.handle(update, context)
+        return
+    if not users.can(uid, "audio"):
+        return
+    key = active_feed(uid)
+    f = await context.bot.get_file(update.message.photo[-1].file_id)
+    dest = USER_COVERS_DIR / f"{key}.jpg"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    await f.download_to_drive(dest)
+    await update.message.reply_text(f"🖼️ Capa de “{feed_name(key)}” atualizada. Atualiza o feed no app.")
+
+
 jobq.register("podcast_tg", _job_podcast_tg)
 jobq.register("optimize", _job_optimize)
+jobq.register("series_tg", _job_series_tg)
 
 
 # ---------------------------------------------------------------- 📝 transcrição + resumo
@@ -917,12 +1168,13 @@ def schedule_summaries(uid, ep_ids: list[str], chat_id: int | None = None) -> No
     """Se a IA tá configurada (e a pessoa não desligou), transcreve e resume em segundo plano."""
     import ai
     import users
-    if not ai.enabled() or not users.get_pref(int(uid), "auto_summary", True) or not _tg_app:
+    if is_series(uid) or not ai.enabled() or not users.get_pref(owner_of(uid), "auto_summary", True) \
+            or not _tg_app:
         return
     for eid in ep_ids:
         try:
             asyncio.get_running_loop().create_task(jobq.run(
-                "transcribe", _tg_app.bot, {"uid": str(uid), "ep_id": eid, "chat_id": chat_id or int(uid)}))
+                "transcribe", _tg_app.bot, {"uid": str(uid), "ep_id": eid, "chat_id": chat_id or owner_of(uid)}))
         except RuntimeError:
             pass
 

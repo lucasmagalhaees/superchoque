@@ -13,6 +13,6 @@ def test_paginacao_e_botoes(data_dir):
     text, kb = feedui.feed_page(7, 0)
     labels = [r[0].text for r in kb.inline_keyboard]
     assert labels[0].endswith("Ep 9")  # mais novo primeiro
-    assert len(kb.inline_keyboard) == feedui.PAGE_SIZE + 1  # + navegação
+    assert len(kb.inline_keyboard) == feedui.PAGE_SIZE + 2  # + navegação + meus feeds
     _, kb2 = feedui.feed_page(7, 1)
     assert any("📌" in r[0].text for r in kb2.inline_keyboard)

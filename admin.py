@@ -164,7 +164,9 @@ def _feeds_list() -> tuple[str, InlineKeyboardMarkup]:
         ttl = podcast.ttl_days(uid)
         prazo = "∞" if ttl <= 0 else f"{ttl:g}d"
         lock = " 🔒" if podcast.single_device(uid) else ""
-        rows.append([_btn(f"🎧 {names.get(uid, uid)} · {info['count']} ep · {prazo}{lock}", f"fu:{uid}")])
+        extra = len(podcast.user_feeds(uid)) - 1
+        more = f" · +{extra} feed(s)" if extra else ""
+        rows.append([_btn(f"🎧 {names.get(uid, uid)} · {info['count']} ep · {prazo}{lock}{more}", f"fu:{uid}")])
     import feedmodels
     rows.append([_btn(f"🧊 Modelos de feed ({len(feedmodels.models())})", "mt")])
     cut = podcast.part_minutes()

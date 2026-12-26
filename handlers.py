@@ -196,6 +196,8 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     remember_name(update.effective_user)
     if await feedui.on_freeze_text(update, context):
         return
+    if await feedui.on_feed_name_text(update, context):
+        return
     if await feedui.on_rename_text(update, context):
         return
     if await feedui.on_ask_text(update, context):
@@ -255,7 +257,9 @@ def _video_kb(user_id: int, url: str, source: str, quality: str = DEFAULT_QUALIT
         query=f"{url} #{quality}", allow_user_chats=True, allow_group_chats=True, allow_channel_chats=True))
     row = [_btn("🎵 Só o áudio", f"va:{lid}")]
     if can(user_id, "audio"):
-        row.append(_btn("🎧 Pro feed", f"vf:{lid}"))
+        import podcast
+        row.append(_btn("📺 Pra série" if podcast.is_series(podcast.active_feed(user_id)) else "🎧 Pro feed",
+                        f"vf:{lid}"))
     tools_row = [_btn("🎞️ GIF", f"gf:{lid}"), _btn("🖼️ Sticker", f"st:{lid}"), _btn("🔖 Salvar", f"sv:{lid}")]
     rows = [[share], row, tools_row]
     fav = groups.favorite(user_id)
@@ -501,7 +505,10 @@ async def _job_to_feed(bot, p: dict, resumed: bool) -> None:
         title = post.get("title") or "Áudio"
         if post.get("author"):
             title = f"{title} — {post['author']}"
-        text = await podcast.ingest(str(user_id), files[0], workdir, "mp3", "audio/mpeg", title, edit,
+        key = podcast.active_feed(user_id)
+        if podcast.is_series(key):
+            key = str(user_id)
+        text = await podcast.ingest(key, files[0], workdir, "mp3", "audio/mpeg", title, edit,
                                     unique=f"url:{url}")
         await edit(text, disable_web_page_preview=True)
     except Exception:
@@ -626,6 +633,10 @@ async def on_media_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await jobq.run("audio", context.bot, {
             "chat_id": chat_id, "user_id": uid, "url": url, "source": source,
             "reply_to": reply_to, "status_id": status.message_id})
+    elif kind == "vf" and podcast.is_series(podcast.active_feed(uid)) and q.message.video:
+        # série: guarda o próprio vídeo que tá na conversa (sem baixar de novo)
+        await podcast.queue_series_video(context.bot, uid, podcast.active_feed(uid), chat_id, q.message.video,
+                                         q.message.caption, reply_to)
     elif kind == "vf":
         podcast.set_owner(str(uid), update.effective_user)
         status = await context.bot.send_message(chat_id, "🎧 Preparando pro feed…", reply_to_message_id=reply_to)

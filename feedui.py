@@ -13,7 +13,7 @@ from users import can, is_allowed
 log = logging.getLogger("x-video-bot.feedui")
 
 PAGE_SIZE = 8
-USER_PREFIXES = ("myopt", "noop_user", "ep:", "epl:", "mq:", "mql", "mfz")
+USER_PREFIXES = ("myopt", "noop_user", "ep:", "epl:", "mq:", "mql", "mfz", "fd:")
 
 
 def _btn(text: str, data: str) -> InlineKeyboardButton:
@@ -27,24 +27,33 @@ def _fmt_ep(uid: int, ep: dict) -> str:
 
 
 def feed_page(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
-    eps = podcast.list_episodes(uid)
+    k = podcast.active_feed(uid)
+    series = podcast.is_series(k)
+    eps = podcast.list_episodes(k)
     total = len(eps)
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     page = max(0, min(page, pages - 1))
-    ttl = podcast.ttl_days(uid)
+    ttl = podcast.ttl_days(k)
+    n_feeds = len(podcast.user_feeds(uid))
     lines = [
-        "🎧 Seu feed",
+        ("📺 " if series else "🎧 ") + (podcast.feed_name(k) if "." in k else "Seu feed"),
         "",
-        f"🔗 {podcast.feed_url(uid)}",
+        f"🔗 {podcast.feed_url(k)}",
         "",
-        f"📼 {total} episódio(s) · ⏱️ {'sem prazo' if ttl <= 0 else f'somem em {ttl:g} dias'}"
-        f" · 📌 fixado não some",
     ]
+    if series:
+        lines.append(f"📼 {total} episódio(s) · 🗂️ temporada atual: {podcast.season(k)}")
+    else:
+        lines.append(f"📼 {total} episódio(s) · ⏱️ {'sem prazo' if ttl <= 0 else f'somem em {ttl:g} dias'}"
+                     f" · 📌 fixado não some")
     if not total:
-        lines += ["", "Vazio. Manda um arquivo de áudio aqui que ele entra no feed."]
+        lines += ["", "Vazio. Manda um vídeo aqui (ou toca em 📺 embaixo de um vídeo do bot) que ele vira episódio."
+                  if series else "Vazio. Manda um arquivo de áudio aqui que ele entra no feed."]
     else:
         lines += ["", "Toca num episódio pra renomear, fixar ou apagar:"]
-    rows = [[_btn(_fmt_ep(uid, ep), f"ep:o:{ep['id']}:{page}")]
+    if series:
+        lines.append("🖼️ Capa: manda uma foto aqui.")
+    rows = [[_btn(_fmt_ep(k, ep), f"ep:o:{ep['id']}:{page}")]
             for ep in eps[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]]
     if pages > 1:
         nav = []
@@ -54,23 +63,30 @@ def feed_page(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
         if page < pages - 1:
             nav.append(_btn("▶️", f"epl:{page + 1}"))
         rows.append(nav)
-    pend = podcast.pending_optimize(uid)
+    if series:
+        rows.append([_btn(f"➕ Nova temporada ({podcast.season(k) + 1})", "fd:se"),
+                     _btn("✏️ Renomear série", "fd:rn")])
+    elif "." in k:
+        rows.append([_btn("✏️ Renomear feed", "fd:rn")])
+    rows.append([_btn(f"📚 Meus feeds ({n_feeds})", "fd:l")])
+    pend = podcast.pending_optimize(k)
     if pend:
         rows.append([_btn(f"⚙️ Otimizar {pend} episódio(s) pesado(s)", "myopt")])
     import feedmodels
-    if uid == feedmodels.ADMIN_ID:
+    if uid == feedmodels.ADMIN_ID and k == str(uid):
         if total:
             rows.append([_btn("🧊 Congelar como modelo (pra outros clonarem)", "mfz")])
         if feedmodels.models():
             rows.append([_btn(f"🧊 Ver modelos ({len(feedmodels.models())})", "mt")])
-    elif feedmodels.models():
+    elif feedmodels.models() and k == str(uid):
         rows.append([_btn("📚 Clonar um feed pronto", "mql")])
     lines.append("\n/feednovo troca o link · /feedlimpar apaga tudo")
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
 def episode_page(uid: int, ep: dict, page: int) -> tuple[str, InlineKeyboardMarkup]:
-    left = podcast.expires_in_days(uid, ep)
+    k = podcast.active_feed(uid)
+    left = podcast.expires_in_days(k, ep)
     prazo = "📌 fixado (não some)" if ep.get("pinned") else ("sem prazo" if left is None else f"some em {left:.1f} dias")
     mins = int(ep.get("duration") or 0) // 60
     text = (f"🎧 {ep['title']}\n\n⏱️ {mins} min · 💾 {ep['size'] / 1024 / 1024:.0f} MB\n🗓️ {prazo}")
@@ -82,7 +98,7 @@ def episode_page(uid: int, ep: dict, page: int) -> tuple[str, InlineKeyboardMark
         [_btn("⬅️ Voltar", f"epl:{page}")],
     ]
     import ai
-    if ai.enabled():
+    if ai.enabled() and not podcast.is_series(k):
         rows.insert(1, [_btn("📝 Resumo", f"ep:s:{eid}:{page}"), _btn("❓ Perguntar", f"ep:a:{eid}:{page}")])
     return text, InlineKeyboardMarkup(rows)
 
@@ -111,8 +127,9 @@ async def on_ask_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> boo
     if not question or question.lower() in ("cancelar", "/cancelar"):
         await update.message.reply_text("Pergunta cancelada.")
         return True
-    ep = podcast.get_episode(uid, eid)
-    text = podcast.get_transcript(uid, eid)
+    k = podcast.active_feed(uid)
+    ep = podcast.get_episode(k, eid)
+    text = podcast.get_transcript(k, eid)
     if not ep or not text:
         await update.message.reply_text("Esse episódio não tá mais disponível.")
         return True
@@ -137,7 +154,7 @@ async def on_rename_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not new or new.lower() in ("cancelar", "/cancelar"):
         await update.message.reply_text("Renomear cancelado.")
         return True
-    if podcast.rename_episode(uid, pending, new):
+    if podcast.rename_episode(podcast.active_feed(uid), pending, new):
         await update.message.reply_text(f"✏️ Renomeado pra “{new[:80]}”. Atualiza o feed no app.")
     else:
         await update.message.reply_text("Esse episódio não existe mais.")
@@ -191,7 +208,11 @@ async def on_user_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             pass
 
         asyncio.get_running_loop().create_task(
-            jobq.run("optimize", context.bot, {"uid": uid, "chat_id": uid}))
+            jobq.run("optimize", context.bot, {"uid": podcast.active_feed(uid), "chat_id": uid}))
+        return
+
+    if data.startswith("fd:"):
+        await on_feeds_button(update, context, data)
         return
 
     if data.startswith("epl:"):
@@ -202,7 +223,8 @@ async def on_user_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     # ep:<ação>:<id>:<página>
     _, action, eid, page = data.split(":")
     page = int(page)
-    ep = podcast.get_episode(uid, eid)
+    k = podcast.active_feed(uid)
+    ep = podcast.get_episode(k, eid)
     if not ep:
         await q.answer("Esse episódio não existe mais.")
         await _edit(q, feed_page(uid, page))
@@ -211,7 +233,7 @@ async def on_user_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await q.answer()
         await _edit(q, episode_page(uid, ep, page))
     elif action == "p":
-        on = podcast.toggle_pin(uid, eid)
+        on = podcast.toggle_pin(k, eid)
         await q.answer("📌 Fixado: não vai sumir" if on else "Desafixado")
         await _edit(q, episode_page(uid, ep, page))
     elif action == "r":
@@ -233,16 +255,126 @@ async def on_user_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                                                "❓ Perguntar sobre o episódio", f"ep:a:{eid}:{page}")]]))
         else:
             await q.answer("📝 Transcrevendo e resumindo… te mando quando ficar pronto.", show_alert=True)
-            podcast.schedule_summaries(uid, [eid], chat_id=uid)
+            podcast.schedule_summaries(k, [eid], chat_id=uid)
     elif action == "a":  # ❓ perguntar
-        if not podcast.get_transcript(uid, eid):
+        if not podcast.get_transcript(k, eid):
             await q.answer("Ainda tô transcrevendo esse episódio. Te aviso quando der pra perguntar.", show_alert=True)
-            podcast.schedule_summaries(uid, [eid], chat_id=uid)
+            podcast.schedule_summaries(k, [eid], chat_id=uid)
             return
         context.user_data["ask_ep"] = eid
         await q.answer()
         await context.bot.send_message(uid, f"❓ Manda sua pergunta sobre “{ep['title'][:60]}” (ou “cancelar”).")
     elif action == "D":
-        podcast.delete_episode(uid, eid)
+        podcast.delete_episode(k, eid)
         await q.answer("🗑️ Apagado")
         await _edit(q, feed_page(uid, page))
+
+
+# ---------------------------------------------------------------- 📚 vários feeds / séries
+
+def feeds_page(uid: int) -> tuple[str, InlineKeyboardMarkup]:
+    act = podcast.active_feed(uid)
+    rows = []
+    for k in podcast.user_feeds(uid):
+        icon = "📺" if podcast.is_series(k) else "🎧"
+        name = podcast.feed_name(k) if "." in k else "Feed principal"
+        n = len(podcast.list_episodes(k))
+        rows.append([_btn(f"{'● ' if k == act else ''}{icon} {name} · {n} ep"[:60], f"fd:o:{k}")])
+    rows.append([_btn("➕ Novo feed de podcast", "fd:np"), _btn("➕ Nova série", "fd:ns")])
+    if "." in act:
+        rows.append([_btn("🗑️ Apagar o feed ativo", "fd:x")])
+    text = ("📚 Seus feeds\n\nO marcado com ● é o ativo: é pra ele que vão os áudios/vídeos que você manda "
+            "e o botão do feed embaixo dos vídeos. Toca num pra ativar e abrir.\n\n"
+            "🎧 podcast = áudio · 📺 série = vídeo com temporadas (o app de podcast mostra T1E1, T1E2…)")
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def cmd_feeds(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text, kb = feeds_page(update.effective_user.id)
+    await update.message.reply_text(text, reply_markup=kb)
+
+
+async def cmd_season(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
+    k = podcast.active_feed(uid)
+    if not podcast.is_series(k):
+        await update.message.reply_text("📺 O feed ativo não é uma série. Escolhe uma em /meusfeeds.")
+        return
+    args = context.args or []
+    if args and args[0].isdigit():
+        podcast.set_season(k, int(args[0]))
+    elif not args:
+        await update.message.reply_text(
+            f"🗂️ “{podcast.feed_name(k)}” tá na temporada {podcast.season(k)}.\n"
+            "Pra mudar: /temporada 2 (os próximos vídeos entram nela, numerados do 1).")
+        return
+    await update.message.reply_text(f"🗂️ Agora os vídeos entram na temporada {podcast.season(k)} "
+                                    f"(próximo: E{podcast.next_episode_number(k, podcast.season(k))}).")
+
+
+async def on_feed_name_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Nome do feed novo / renomear feed. True = tratou."""
+    pend = context.user_data.pop("feed_name", None) if context.user_data is not None else None
+    if not pend:
+        return False
+    uid = update.effective_user.id
+    name = (update.message.text or "").strip()
+    if not name or name.lower() in ("cancelar", "/cancelar"):
+        await update.message.reply_text("Cancelado.")
+        return True
+    if pend == "rename":
+        podcast.rename_feed(podcast.active_feed(uid), name)
+        await update.message.reply_text(f"✏️ Agora se chama “{name[:80]}”. Atualiza o feed no app.")
+    else:
+        k = podcast.create_feed(uid, name, pend)
+        what = "📺 Série" if pend == "series" else "🎧 Feed"
+        how = ("Manda os vídeos aqui (ou toca em 📺 embaixo de um vídeo do bot): cada um vira o próximo episódio "
+               "da temporada 1. Nova temporada: /temporada 2. Capa: manda uma foto."
+               if pend == "series" else "Os áudios que você mandar agora vão pra ele.")
+        await update.message.reply_text(
+            f"{what} “{name[:80]}” criado e ativo.\n\n🔗 {podcast.feed_url(k)}\n\n{how}",
+            disable_web_page_preview=True)
+    text, kb = feed_page(uid)
+    await update.message.reply_text(text, reply_markup=kb, disable_web_page_preview=True)
+    return True
+
+
+async def on_feeds_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str) -> None:
+    q = update.callback_query
+    uid = update.effective_user.id
+    parts = data.split(":", 2)
+    act = parts[1]
+    if act == "l":
+        await q.answer()
+        await _edit(q, feeds_page(uid))
+    elif act == "o":
+        podcast.set_active(uid, parts[2])
+        await q.answer(f"● Ativo: {podcast.feed_name(parts[2]) if '.' in parts[2] else 'feed principal'}")
+        await _edit(q, feed_page(uid))
+    elif act in ("np", "ns"):
+        context.user_data["feed_name"] = "series" if act == "ns" else "podcast"
+        await q.answer()
+        await q.message.reply_text(("📺 Qual o nome da série?" if act == "ns" else "🎧 Qual o nome do feed novo?")
+                                   + " (ou “cancelar”)")
+    elif act == "rn":
+        context.user_data["feed_name"] = "rename"
+        await q.answer()
+        await q.message.reply_text("✏️ Qual o novo nome? (ou “cancelar”)")
+    elif act == "se":
+        k = podcast.active_feed(uid)
+        if podcast.is_series(k):
+            podcast.set_season(k, podcast.season(k) + 1)
+            await q.answer(f"🗂️ Temporada {podcast.season(k)}: os próximos vídeos entram nela")
+        await _edit(q, feed_page(uid))
+    elif act == "x":
+        k = podcast.active_feed(uid)
+        await q.answer()
+        await _edit(q, (f"🗑️ Apagar “{podcast.feed_name(k)}” e todos os episódios? O link para de funcionar. "
+                        "Não dá pra desfazer.",
+                        InlineKeyboardMarkup([[_btn("Sim, apagar", "fd:X"), _btn("Cancelar", "fd:l")]])))
+    elif act == "X":
+        k = podcast.active_feed(uid)
+        name = podcast.feed_name(k)
+        podcast.delete_feed(k)
+        await q.answer(f"🗑️ “{name}” apagado")
+        await _edit(q, feeds_page(uid))
