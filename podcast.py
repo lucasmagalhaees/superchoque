@@ -613,6 +613,8 @@ def _rss(uid: str, token: str, owner: str) -> str:
             f"<pubDate>{pub}</pubDate>"
             f"<enclosure url=\"{escape(url)}\" length=\"{ep['size']}\" type=\"{ep['mime']}\"/>"
             + (f"<itunes:duration>{dur}</itunes:duration>" if dur else "")
+            + (f'<itunes:image href="{PUBLIC_URL}/thumb/{token}/{ep["id"]}.jpg"/>'
+               if ep.get("mime", "").startswith("video") else "")
             + (f"<itunes:season>{ep['season']}</itunes:season><itunes:episode>{ep['episode']}</itunes:episode>"
                "<itunes:episodeType>full</itunes:episodeType>" if series and ep.get("episode") else "")
             + (f"<description>{escape(_summary_text(ep))}</description>"
@@ -639,11 +641,21 @@ def _rss(uid: str, token: str, owner: str) -> str:
     )
 
 
+def _wants_html(request) -> bool:
+    """Navegador pede text/html primeiro; app de podcast pede rss/xml ou */*. ?rss força o XML."""
+    if "rss" in request.query:
+        return False
+    accept = request.headers.get("Accept", "")
+    return accept.startswith("text/html") or ("text/html" in accept and "xml" not in accept.split(",")[0])
+
+
 async def http_feed(request: web.Request) -> web.Response:
     token = request.match_info["token"]
     uid = _uid_by_token(token)
     if not uid:
         raise web.HTTPNotFound()
+    if _wants_html(request):  # abriu o link no navegador: mostra a página de assistir, não o XML
+        return await http_watch(request)
     return web.Response(
         text=_rss(uid, token, _state.get("owners", {}).get(str(owner_of(uid))) or ""),
         content_type="application/rss+xml", charset="utf-8",
@@ -687,15 +699,72 @@ def viewers_now(token: str, now: float | None = None) -> int:
     return len(stack)
 
 
-def admit(key, token: str, device: str, now: float | None = None) -> bool:
+_vinfo: dict[str, dict[str, dict]] = {}   # token -> aparelho -> {"ip", "ua", "since"}
+_kicked: dict[str, dict[str, float]] = {}  # token -> aparelho -> até quando tá barrado
+KICK_MINUTES = 30
+
+
+def is_kicked(token: str, device: str, now: float | None = None) -> bool:
+    until = _kicked.get(token, {}).get(device)
+    return bool(until and (now or time.time()) < until)
+
+
+def track(token: str, device: str, ip: str = "", ua: str = "", now: float | None = None) -> None:
+    """Marca o aparelho como assistindo (pra lista 👀 e pro derrubar), sem limite."""
+    now = now or time.time()
+    _viewers.setdefault(token, {})[device] = now
+    info = _vinfo.setdefault(token, {}).setdefault(device, {"since": now})
+    info.update(ip=ip or info.get("ip", ""), ua=ua or info.get("ua", ""))
+
+
+def admit(key, token: str, device: str, now: float | None = None, ip: str = "", ua: str = "") -> bool:
     """True = pode assistir. Já tá na pilha: renova. Tem vaga: empilha. Cheia: o recém-chegado sai."""
     now = now or time.time()
+    if is_kicked(token, device, now):
+        return False
     viewers_now(token, now)
     stack = _viewers.setdefault(token, {})
     if device in stack or len(stack) < max_viewers(key):
-        stack[device] = now
+        track(token, device, ip, ua, now)
         return True
     return False
+
+
+def watching(key, now: float | None = None) -> list[dict]:
+    """Quem tá assistindo agora (mais antigo primeiro)."""
+    token = _token(key)
+    viewers_now(token, now)
+    out = []
+    for dev, seen in _viewers.get(token, {}).items():
+        info = _vinfo.get(token, {}).get(dev, {})
+        out.append({"dev": dev, "seen": seen, "since": info.get("since", seen), "ip": info.get("ip", ""),
+                    "ua": _ua_name(info.get("ua", ""))})
+    return out
+
+
+def _ua_name(ua: str) -> str:
+    u = ua.lower()
+    for k, name in (("appletv", "Apple TV"), ("crkey", "Chromecast"), ("smart-tv", "Smart TV"), ("tizen", "TV Samsung"),
+                    ("webos", "TV LG"), ("pocket casts", "Pocket Casts"), ("overcast", "Overcast"),
+                    ("applecoremedia", "Apple (AirPlay/Podcasts)"), ("iphone", "iPhone"), ("ipad", "iPad"),
+                    ("android", "Android"), ("macintosh", "Mac"), ("windows", "Windows"), ("linux", "Linux")):
+        if k in u:
+            return name
+    return ua[:30] or "?"
+
+
+def kick(key, device: str | None = None) -> int:
+    """Derruba um aparelho (ou todos) e barra por KICK_MINUTES. Libera também a trava de 1 aparelho."""
+    token = _token(key)
+    stack = _viewers.get(token, {})
+    devs = [device] if device else list(stack)
+    until = time.time() + KICK_MINUTES * 60
+    for d in devs:
+        stack.pop(d, None)
+        _vinfo.get(token, {}).pop(d, None)
+        _kicked.setdefault(token, {})[d] = until
+    _active.pop(token, None)
+    return len(devs)
 
 
 def _device_id(request) -> str:
@@ -739,14 +808,21 @@ async def http_media(request: web.Request) -> web.StreamResponse:
     ua = request.headers.get("User-Agent", "")
     log.info("media %s uid=%s ip=%s range=%s ua=%s", fname, uid, ip,
              request.headers.get("Range", "-"), ua[:60])
-    if is_public(uid) and not admit(uid, token, _device_id(request), now):
-        raise web.HTTPTooManyRequests(text="Lotado: tem gente demais assistindo agora. Tenta daqui a pouco.")
+    dev = _device_id(request)
+    if is_kicked(token, dev, now):
+        raise web.HTTPForbidden(text="O dono do feed liberou a vaga pra outra pessoa. Tenta mais tarde.")
+    if is_public(uid):
+        if not admit(uid, token, dev, now, ip, ua):
+            raise web.HTTPTooManyRequests(text="Lotado: tem gente demais assistindo agora. Tenta daqui a pouco.")
+    else:
+        track(token, dev, ip, ua, now)
     if single_device(uid):
         # "aparelho" = app/sistema (User-Agent). Assim o mesmo celular trocando de IPv4 pra IPv6
         # ou de Wi-Fi pra 4G não é barrado; outro aparelho/app no mesmo período é.
         device = ua or ip
         cur = _active.get(token)
-        if cur and cur["device"] != device and now - cur["seen"] < LOCK_MINUTES * 60:
+        # TV/AirPlay/Chromecast na mesma casa (mesmo IP) não conta como outro lugar
+        if cur and cur["device"] != device and cur["ip"] != ip and now - cur["seen"] < LOCK_MINUTES * 60:
             stats.record_blocked(owner_of(uid))
             await _alert_share(uid, cur["ip"], ip)
             raise web.HTTPForbidden(text="Esse feed já está em uso em outro dispositivo.")
@@ -803,54 +879,15 @@ def _fmt_dur(sec) -> str:
 
 
 def watch_html(key: str, token: str) -> str:
-    from html import escape as h
-    import json as _json
-    series = is_series(key)
+    import watchpage
     eps = list(_state["episodes"].get(key, []))
-    if series:
-        eps.sort(key=lambda e: (e.get("season", 1), e.get("episode", 0), e["ts"]))
+    if cover_path(key):
+        cover = f"/cover/{token}.jpg"
+    elif eps and eps[0].get("mime", "").startswith("video"):
+        cover = f"/thumb/{token}/{eps[0]['id']}.jpg"
     else:
-        eps.sort(key=lambda e: e["ts"], reverse=True)
-    items = [{"id": e["id"], "src": f"/media/{token}/{e['file']}", "title": e["title"],
-              "video": e.get("mime", "").startswith("video"), "dur": _fmt_dur(e.get("duration")),
-              "season": e.get("season"), "thumb": f"/thumb/{token}/{e['id']}.jpg"} for e in eps]
-    cards, last_season = [], None
-    for i, it in enumerate(items):
-        if series and it["season"] != last_season:
-            last_season = it["season"]
-            cards.append(f"<h2>Temporada {h(str(last_season))}</h2>")
-        pic = (f"<img loading=lazy src='{h(it['thumb'])}' alt=''>" if it["video"] else "<div class=aud>🎧</div>")
-        cards.append(f"<button class=ep data-i='{i}'>{pic}<span class=t>{h(it['title'])}</span>"
-                     f"<span class=d>{h(it['dur'])}</span></button>")
-    title = h(feed_name(key))
-    data = _json.dumps(items).replace("</", "<\\/")
-    return f"""<!DOCTYPE html><html lang=pt-br><head><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1"><title>{title}</title>
-<meta name=robots content=noindex><style>
-:root{{color-scheme:dark}}body{{margin:0;font:15px/1.4 system-ui,sans-serif;background:#0f1115;color:#e8e8ea}}
-header{{padding:14px 16px;position:sticky;top:0;background:#0f1115ee;backdrop-filter:blur(6px);z-index:2}}
-h1{{font-size:18px;margin:0}}#player{{width:100%;max-height:62vh;background:#000;display:none}}
-#now{{padding:8px 16px;color:#aab;display:none}}main{{padding:0 12px 40px}}
-h2{{font-size:15px;color:#9aa;margin:18px 4px 8px}}
-.ep{{display:flex;gap:10px;align-items:center;width:100%;text-align:left;background:#181b22;border:0;
-color:inherit;border-radius:10px;padding:8px;margin:6px 0;cursor:pointer;font:inherit}}
-.ep.on{{outline:2px solid #6c8cff}}.ep img,.aud{{width:120px;aspect-ratio:16/9;object-fit:cover;border-radius:6px;
-background:#222;flex:none;display:flex;align-items:center;justify-content:center;font-size:26px}}
-.t{{flex:1}}.d{{color:#99a;font-variant-numeric:tabular-nums}}</style></head><body>
-<header><h1>{'📺' if series else '🎧'} {title}</h1></header>
-<video id=player controls playsinline preload=metadata></video><div id=now></div>
-<main>{''.join(cards) or '<p>Nenhum episódio ainda.</p>'}</main>
-<script>
-const items={data};const p=document.getElementById('player'),now=document.getElementById('now');let cur=-1;
-function play(i){{if(i<0||i>=items.length)return;cur=i;const it=items[i];p.style.display='block';now.style.display='block';
-p.src=it.src;p.poster=it.video?it.thumb:'';p.play().catch(()=>{{}});now.textContent='▶️ '+it.title;
-document.querySelectorAll('.ep').forEach(b=>b.classList.toggle('on',+b.dataset.i===i));
-try{{localStorage.setItem('last-{h(token)}',String(i))}}catch(e){{}}window.scrollTo({{top:0,behavior:'smooth'}});}}
-document.querySelectorAll('.ep').forEach(b=>b.onclick=()=>play(+b.dataset.i));
-p.addEventListener('ended',()=>{{if({'true' if series else 'false'})play(cur+1)}});
-setInterval(()=>fetch(location.pathname+'/ping',{{method:'POST'}}).then(r=>{{if(r.status==429){{p.pause();
-now.style.display='block';now.textContent='📺 Lotado agora: tenta de novo daqui a pouco.'}}}}).catch(()=>{{}}),30000);
-</script></body></html>"""
+        cover = "/cover.jpg"
+    return watchpage.render(feed_name(key), token, is_series(key), eps, cover, time.time())
 
 
 async def http_watch(request: web.Request) -> web.StreamResponse:
@@ -859,7 +896,8 @@ async def http_watch(request: web.Request) -> web.StreamResponse:
     if not key:
         raise web.HTTPNotFound()
     dev = request.cookies.get("sv") or uuid.uuid4().hex
-    if is_public(key) and not admit(key, token, dev):
+    ip, ua = _client_ip(request), request.headers.get("User-Agent", "")
+    if is_kicked(token, dev) or (is_public(key) and not admit(key, token, dev, None, ip, ua)):
         resp = web.Response(status=429, content_type="text/html", text=(
             "<!DOCTYPE html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
             "<meta http-equiv=refresh content=30><body style='font:16px system-ui;background:#0f1115;color:#eee;"
@@ -878,7 +916,14 @@ async def http_ping(request: web.Request) -> web.StreamResponse:
     key = _uid_by_token(token)
     if not key:
         raise web.HTTPNotFound()
-    ok = not is_public(key) or admit(key, token, _device_id(request))
+    dev, ip, ua = _device_id(request), _client_ip(request), request.headers.get("User-Agent", "")
+    if is_kicked(token, dev):
+        ok = False
+    elif is_public(key):
+        ok = admit(key, token, dev, None, ip, ua)
+    else:
+        track(token, dev, ip, ua)
+        ok = True
     return web.json_response({"ok": ok, "now": viewers_now(token), "max": max_viewers(key)},
                              status=200 if ok else 429)
 

@@ -57,7 +57,7 @@ def test_serie_com_temporadas_no_rss(tmp_path):
     assert eps[-1]["title"] == "T2E1 · O retorno" and eps[-1]["mime"] == "video/mp4"
     xml = podcast._rss(s, podcast._token(s), "@x")
     assert "<itunes:type>serial</itunes:type>" in xml and "<itunes:season>2</itunes:season>" in xml
-    assert "<title>Lost</title>" in xml and 'type="video/mp4"' in xml
+    assert "<title>Lost</title>" in xml and 'type="video/mp4"' in xml and "/thumb/" in xml
 
 
 def test_titulo_do_episodio_tira_marcador_de_parte():
@@ -115,7 +115,7 @@ def test_pagina_assistir_e_miniatura(tmp_path):
     ep = podcast._state["episodes"][s][-1]
     assert podcast._thumb_path(s, ep).exists()
     html = podcast.watch_html(s, podcast._token(s))
-    assert "Temporada 1" in html and "Série &lt;Web&gt;" in html and "</script>\"" not in html
+    assert '"season": 1' in html and "Série &lt;Web&gt;" in html and "Piloto <\\/script>" in html
     assert f"/media/{podcast._token(s)}/{ep['file']}" in html
 
 
@@ -173,3 +173,30 @@ def test_duplicado_por_impressao_digital(tmp_path):
     gone = asyncio.run(podcast.dedupe(s))
     assert [e["id"] for e in gone] == ["zz"]
     assert [e["episode"] for e in podcast._state["episodes"][s]] == [1, 2]
+
+
+
+def test_link_do_feed_vira_pagina_no_navegador():
+    from aiohttp.test_utils import make_mocked_request
+    req = make_mocked_request("GET", "/feed/x.xml", headers={"Accept": "text/html,application/xhtml+xml,*/*"})
+    assert podcast._wants_html(req)
+    for acc in ("application/rss+xml", "*/*", ""):
+        assert not podcast._wants_html(make_mocked_request("GET", "/feed/x.xml", headers={"Accept": acc}))
+    assert not podcast._wants_html(make_mocked_request("GET", "/feed/x.xml?rss=1", headers={"Accept": "text/html"}))
+
+
+def test_derrubar_quem_ta_assistindo():
+    s = podcast.create_feed(6700, "Cheia", "series")
+    podcast.set_series_opt(s, public=True, max_viewers=2)
+    tok = podcast._token(s)
+    t = 5000.0
+    assert podcast.admit(s, tok, "tv", t, "1.2.3.4", "AppleTV11,1")
+    assert podcast.admit(s, tok, "cel", t, "5.6.7.8", "Mozilla (iPhone)")
+    assert not podcast.admit(s, tok, "eu", t)                       # lotado
+    assert [v["ua"] for v in podcast.watching(s, t)] == ["Apple TV", "iPhone"]
+    podcast.kick(s, "cel")
+    assert podcast.admit(s, tok, "eu", t + 1)                       # vaga liberada pra mim
+    assert not podcast.admit(s, tok, "cel", t + 2)                  # derrubado fica barrado
+    assert podcast.kick(s) == 2 and podcast.watching(s, t + 3) == []
+    text, kb = feedui.watching_page(6700)
+    assert "Ninguém" in text
