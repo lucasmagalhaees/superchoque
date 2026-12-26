@@ -25,7 +25,7 @@ def _load() -> dict:
 
 # Permissões por usuário: o que cada um pode usar. Quem não tem entrada pode tudo.
 PERM_KINDS = {"x": "🐦 Tweets", "yt": "▶️ Shorts", "tt": "🕺 TikTok", "ig": "📸 Instagram", "audio": "🎧 Podcasts",
-              "groups": "👥 Pôr em grupos", "fav": "⭐ Grupo favorito"}
+              "groups": "👥 Pôr em grupos", "fav": "⭐ Favorito (grupo ou contato)"}
 # Permissões que começam DESLIGADAS pra quem é liberado (o admin liga no painel)
 DEFAULT_OFF = {"groups", "fav"}
 

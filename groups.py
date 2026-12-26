@@ -13,7 +13,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 from config import ADMIN_ID
-from users import PREFS, SETTINGS, _save, can, display_name, get_pref, is_allowed
+from users import PREFS, SETTINGS, _save, can, display_name, get_pref, is_allowed, public_name
 
 log = logging.getLogger("x-video-bot.groups")
 
@@ -203,7 +203,46 @@ def favorite(uid: int) -> dict | None:
     if not can(uid, "fav"):
         return None
     fav = get_pref(uid, "fav_chat")
+    if fav and fav.get("type") == "user":  # contato: o bot já confirmou que consegue falar com ele
+        return fav
     return fav if fav and group_approved(fav.get("id")) else None
+
+
+PICK_CONTACT = 7  # request_id do botão "escolher contato"
+
+
+def _contact_keyboard():
+    from telegram import KeyboardButton, KeyboardButtonRequestUsers, ReplyKeyboardMarkup
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton("👤 Escolher um contato", request_users=KeyboardButtonRequestUsers(
+            PICK_CONTACT, user_is_bot=False, max_quantity=1, request_name=True, request_username=True))]],
+        resize_keyboard=True, one_time_keyboard=True)
+
+
+async def on_user_shared(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Pessoa escolheu um contato no botão 👤: vira o favorito (se o bot consegue falar com ele)."""
+    from telegram import ReplyKeyboardRemove
+    shared = update.message.users_shared
+    user = update.effective_user
+    if shared.request_id != PICK_CONTACT or not shared.users or not is_allowed(user.id) or not can(user.id, "fav"):
+        return
+    c = shared.users[0]
+    title = f"@{c.username}" if c.username else " ".join(x for x in (c.first_name, c.last_name) if x) or str(c.user_id)
+    try:  # só dá pra mandar pra quem já deu /start no bot; isso também avisa a pessoa
+        await context.bot.send_message(
+            c.user_id, f"⭐ {public_name(user.id)} escolheu você pra receber os vídeos dele por aqui.\n"
+                       "Não quer? É só bloquear o bot.")
+    except Exception:
+        me = await context.bot.get_me()
+        await update.message.reply_text(
+            f"❌ Não consigo mandar mensagem pra {title}: a pessoa precisa abrir o bot e dar /start primeiro.\n"
+            f"Manda esse link pra ela: t.me/{me.username}", reply_markup=ReplyKeyboardRemove())
+        return
+    PREFS.setdefault(str(user.id), {})["fav_chat"] = {"id": c.user_id, "title": title, "type": "user"}
+    _save()
+    await update.message.reply_text(
+        f"⭐ Pronto: {title} é seu favorito. Os vídeos vão ter o botão “⭐ Mandar pra {title}” "
+        "(e o envio automático do /ajustes vale pra ele também).", reply_markup=ReplyKeyboardRemove())
 
 
 async def cmd_favorite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -214,9 +253,11 @@ async def cmd_favorite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if chat.type == "private":
         fav = favorite(user.id)
         await update.message.reply_text(
-            (f"⭐ Seu grupo favorito: {fav['title']}\nPra trocar: manda /favorito dentro do outro grupo. "
-             "Envio automático: /ajustes.") if fav else
-            "⭐ Pra escolher o favorito, manda /favorito dentro do grupo (o bot tem que estar lá e liberado).")
+            (f"⭐ Seu favorito: {fav['title']}\n\n" if fav else "⭐ Você ainda não tem favorito.\n\n")
+            + "Pra escolher:\n• 👤 um contato: toca no botão aqui embaixo\n"
+              "• 👥 um grupo: manda /favorito dentro do grupo (o bot tem que estar lá e liberado)\n\n"
+              "Envio automático: /ajustes.",
+            reply_markup=_contact_keyboard())
         return
     if not is_allowed(user.id):
         return

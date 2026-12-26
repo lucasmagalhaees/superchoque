@@ -575,10 +575,10 @@ async def on_media_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                                                   q.message.chat_id, q.message.message_id, q.message.caption)
             await q.answer(f"⭐ Mandado pra {title}!")
         except LookupError:
-            await q.answer("Você não tem grupo favorito. Manda /favorito dentro do grupo.", show_alert=True)
+            await q.answer("Você não tem favorito. Manda /favorito (contato ou grupo).", show_alert=True)
         except Exception:
             log.exception("falha ao mandar pro favorito")
-            await q.answer("❌ Não consegui mandar. O bot ainda tá no grupo?", show_alert=True)
+            await q.answer("❌ Não consegui mandar. O bot ainda tá no grupo (ou o contato bloqueou o bot)?", show_alert=True)
         return
     if kind in ("gf", "st"):  # GIF / sticker do vídeo da própria mensagem
         await tools.convert_button(q, context, uid, "gif" if kind == "gf" else "sticker")
@@ -654,8 +654,8 @@ def settings_page(uid: int):
         rows += [[_btn(f"⭐ Favorito: {fav['title'][:30]}", "noop_user")],
                  [_btn(f"🤖 Mandar tudo automático: {'✅' if auto else '❌'}", "uf:auto"),
                   _btn("❌ Tirar", "uf:off")]]
-    fav_line = (f"⭐ Grupo favorito: {fav['title']}\n" if fav else
-                "⭐ Grupo favorito: nenhum (manda /favorito dentro do grupo)\n" if can(uid, "fav") else "")
+    fav_line = (f"⭐ Favorito: {fav['title']}\n" if fav else
+                "⭐ Favorito: nenhum (manda /favorito: contato ou grupo)\n" if can(uid, "fav") else "")
     text = (f"⚙️ Ajustes\n\n🎬 Qualidade: {dict(q_opts).get(cur_q, cur_q)}\n"
             f"📝 Legenda: {CAPTION_MODES.get(cur_c, cur_c)}\n{fav_line}\n"
             "Mais qualidade = arquivo maior (demora mais e gasta mais dados).")
