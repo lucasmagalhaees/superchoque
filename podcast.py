@@ -238,8 +238,14 @@ def feed_url(uid: int) -> str:
     return f"{PUBLIC_URL}/feed/{_token(uid)}.xml"
 
 
+def watch_url(key) -> str:
+    """Página pra assistir/ouvir no navegador (mesmo token do feed)."""
+    return f"{PUBLIC_URL}/v/{_token(key)}"
+
+
 def _delete_episode(uid: str, ep: dict) -> None:
     (MEDIA_DIR / uid / ep["file"]).unlink(missing_ok=True)
+    (MEDIA_DIR / uid / f"{ep['id']}.jpg").unlink(missing_ok=True)
     transcript_path(uid, ep["id"]).unlink(missing_ok=True)
 
 
@@ -708,6 +714,100 @@ async def http_media(request: web.Request) -> web.StreamResponse:
     return web.FileResponse(MEDIA_DIR / uid / fname, headers={"Content-Type": ep["mime"]})
 
 
+# ---------------------------------------------------------------- ▶️ assistir no navegador
+
+def _thumb_path(key: str, ep: dict) -> Path:
+    return MEDIA_DIR / key / f"{ep['id']}.jpg"
+
+
+def make_thumb(key: str, ep: dict) -> Path | None:
+    """Miniatura do episódio de vídeo (um quadro a ~10% do vídeo)."""
+    out = _thumb_path(key, ep)
+    if out.exists():
+        return out
+    src = MEDIA_DIR / key / ep["file"]
+    if not src.exists() or not ep.get("mime", "").startswith("video"):
+        return None
+    at = max(1, int((ep.get("duration") or 10) * 0.1))
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(at), "-i", str(src), "-frames:v", "1",
+                    "-vf", "scale=480:-2", "-q:v", "4", str(out)], capture_output=True, timeout=60)
+    return out if out.exists() else None
+
+
+async def http_thumb(request: web.Request) -> web.StreamResponse:
+    key = _uid_by_token(request.match_info["token"])
+    ep = get_episode(key, request.match_info["ep_id"]) if key else None
+    if not ep:
+        raise web.HTTPNotFound()
+    path = await asyncio.to_thread(make_thumb, key, ep)
+    if not path:
+        raise web.HTTPNotFound()
+    return web.FileResponse(path, headers={"Cache-Control": "max-age=86400"})
+
+
+def _fmt_dur(sec) -> str:
+    sec = int(sec or 0)
+    return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
+
+
+def watch_html(key: str, token: str) -> str:
+    from html import escape as h
+    import json as _json
+    series = is_series(key)
+    eps = list(_state["episodes"].get(key, []))
+    if series:
+        eps.sort(key=lambda e: (e.get("season", 1), e.get("episode", 0), e["ts"]))
+    else:
+        eps.sort(key=lambda e: e["ts"], reverse=True)
+    items = [{"id": e["id"], "src": f"/media/{token}/{e['file']}", "title": e["title"],
+              "video": e.get("mime", "").startswith("video"), "dur": _fmt_dur(e.get("duration")),
+              "season": e.get("season"), "thumb": f"/thumb/{token}/{e['id']}.jpg"} for e in eps]
+    cards, last_season = [], None
+    for i, it in enumerate(items):
+        if series and it["season"] != last_season:
+            last_season = it["season"]
+            cards.append(f"<h2>Temporada {h(str(last_season))}</h2>")
+        pic = (f"<img loading=lazy src='{h(it['thumb'])}' alt=''>" if it["video"] else "<div class=aud>🎧</div>")
+        cards.append(f"<button class=ep data-i='{i}'>{pic}<span class=t>{h(it['title'])}</span>"
+                     f"<span class=d>{h(it['dur'])}</span></button>")
+    title = h(feed_name(key))
+    data = _json.dumps(items).replace("</", "<\\/")
+    return f"""<!DOCTYPE html><html lang=pt-br><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>{title}</title>
+<meta name=robots content=noindex><style>
+:root{{color-scheme:dark}}body{{margin:0;font:15px/1.4 system-ui,sans-serif;background:#0f1115;color:#e8e8ea}}
+header{{padding:14px 16px;position:sticky;top:0;background:#0f1115ee;backdrop-filter:blur(6px);z-index:2}}
+h1{{font-size:18px;margin:0}}#player{{width:100%;max-height:62vh;background:#000;display:none}}
+#now{{padding:8px 16px;color:#aab;display:none}}main{{padding:0 12px 40px}}
+h2{{font-size:15px;color:#9aa;margin:18px 4px 8px}}
+.ep{{display:flex;gap:10px;align-items:center;width:100%;text-align:left;background:#181b22;border:0;
+color:inherit;border-radius:10px;padding:8px;margin:6px 0;cursor:pointer;font:inherit}}
+.ep.on{{outline:2px solid #6c8cff}}.ep img,.aud{{width:120px;aspect-ratio:16/9;object-fit:cover;border-radius:6px;
+background:#222;flex:none;display:flex;align-items:center;justify-content:center;font-size:26px}}
+.t{{flex:1}}.d{{color:#99a;font-variant-numeric:tabular-nums}}</style></head><body>
+<header><h1>{'📺' if series else '🎧'} {title}</h1></header>
+<video id=player controls playsinline preload=metadata></video><div id=now></div>
+<main>{''.join(cards) or '<p>Nenhum episódio ainda.</p>'}</main>
+<script>
+const items={data};const p=document.getElementById('player'),now=document.getElementById('now');let cur=-1;
+function play(i){{if(i<0||i>=items.length)return;cur=i;const it=items[i];p.style.display='block';now.style.display='block';
+p.src=it.src;p.poster=it.video?it.thumb:'';p.play().catch(()=>{{}});now.textContent='▶️ '+it.title;
+document.querySelectorAll('.ep').forEach(b=>b.classList.toggle('on',+b.dataset.i===i));
+try{{localStorage.setItem('last-{h(token)}',String(i))}}catch(e){{}}window.scrollTo({{top:0,behavior:'smooth'}});}}
+document.querySelectorAll('.ep').forEach(b=>b.onclick=()=>play(+b.dataset.i));
+p.addEventListener('ended',()=>{{if({'true' if series else 'false'})play(cur+1)}});
+</script></body></html>"""
+
+
+async def http_watch(request: web.Request) -> web.StreamResponse:
+    token = request.match_info["token"]
+    key = _uid_by_token(token)
+    if not key:
+        raise web.HTTPNotFound()
+    return web.Response(text=watch_html(key, token), content_type="text/html",
+                        headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex"})
+
+
 # ---------------------------------------------------------------- capa = foto do bot
 
 COVER_FILE = DATA_DIR / "cover.jpg"
@@ -870,6 +970,8 @@ async def start_server(_app=None) -> None:
     web_app.add_routes([
         web.get("/feed/{token}.xml", http_feed),
         web.get("/media/{token}/{fname}", http_media),
+        web.get("/v/{token}", http_watch),
+        web.get("/thumb/{token}/{ep_id}.jpg", http_thumb),
         web.get("/health", http_health),
         web.get("/cover.jpg", http_cover),
         web.get("/cover/{token}.jpg", http_user_cover),
@@ -1063,7 +1165,8 @@ async def ingest_video(key: str, src: Path, workdir: Path, title: str, edit, uni
     stats.record(owner_of(key), "audio", dest.stat().st_size)
     prune(key)
     _save()
-    return (f"📺 “{feed_name(key)}” · T{s}E{n}: {title[:80]}\n\n🎧 {feed_url(key)}\n\n"
+    await asyncio.to_thread(make_thumb, key, eps[-1])
+    return (f"📺 “{feed_name(key)}” · T{s}E{n}: {title[:80]}\n\n▶️ Assistir: {watch_url(key)}\n\n"
             "Próximo vídeo que você mandar vira o episódio seguinte. Nova temporada: /temporada")
 
 
@@ -1143,14 +1246,15 @@ async def _job_series_batch(bot, p: dict, resumed: bool) -> None:
 RECENT_MAX = 40
 
 
-def remember_video(uid, video, title: str) -> None:
+def remember_video(uid, video, title: str, author: str = "") -> None:
     """Guarda os vídeos que o bot mandou pra pessoa (file_id do Telegram: não ocupa disco)."""
     if not video:
         return
     lst = _state.setdefault("recent", {}).setdefault(str(uid), [])
     lst[:] = [r for r in lst if r["unique"] != video.file_unique_id]
     lst.append({"file_id": video.file_id, "unique": video.file_unique_id, "dur": video.duration or 0,
-                "size": video.file_size or 0, "title": series_title(title, None) or "Vídeo", "ts": time.time()})
+                "size": video.file_size or 0, "title": series_title(title, None) or "Vídeo", "ts": time.time(),
+                "author": author})
     del lst[:-RECENT_MAX]
     _save()
 
@@ -1178,6 +1282,7 @@ def history_for(uid, key, limit: int = 15) -> list[dict]:
     else:
         allowed = {(downloader.link_get(i["lid"]) or {}).get("url") for i in tools.saved_list(int(uid))}
     known = {r["file_id"] for r in _state.get("recent", {}).get(str(uid), [])}
+    mins = series_min_minutes(key) * 60
     seen, out = set(), []
     entries = list(downloader._cache.items())
     for pos, (ck, entry) in enumerate(reversed(entries)):
@@ -1186,17 +1291,63 @@ def history_for(uid, key, limit: int = 15) -> list[dict]:
             continue
         seen.add(url)
         ids = entry.get("ids") or []
-        title = series_title((entry.get("post") or {}).get("title"), None) or "Vídeo"
+        post = entry.get("post") or {}
+        title = series_title(post.get("title"), None) or "Vídeo"
+        meta = entry.get("meta") or {}
         for i, fid in enumerate(ids):
             unique = "h" + hashlib.sha1(fid.encode()).hexdigest()[:12]
             if fid in known or _find_dup(key, "src", unique):
                 continue
-            out.append({"file_id": fid, "unique": unique, "dur": None, "size": 0,
+            dur = _part_duration(meta, i, len(ids))
+            if dur is not None and dur < mins:
+                continue  # sabemos que é curto: nem mostra
+            out.append({"file_id": fid, "unique": unique, "dur": dur, "size": 0, "url": url,
                         "title": f"{title} ({i + 1}/{len(ids)})" if len(ids) > 1 else title,
+                        "author": meta.get("author") or post.get("author", ""), "posted": meta.get("ts") or 0,
                         "ts": len(entries) - pos + i / 100, "old": True})
         if len(out) >= limit:
             break
     return out[:limit]
+
+
+def _part_duration(meta: dict, i: int, n: int) -> float | None:
+    durs = meta.get("durs")
+    if not durs:
+        return None
+    if meta.get("parts") or len(durs) == n:  # uma duração por arquivo enviado
+        return durs[i] if i < len(durs) else None
+    if len(durs) == 1 and n > 1:  # vídeo enorme fatiado em episódios de ~30 min
+        import downloader
+        seg = downloader.PART_SECONDS
+        return max(0.0, min(seg, durs[0] - i * seg))
+    return durs[0] if durs else None
+
+
+async def fill_history_meta(uid, key, limit: int = 40) -> int:
+    """Busca duração/autor/data dos vídeos antigos do X que ainda não têm (fxtwitter, em paralelo)."""
+    import downloader
+    if not downloader._cache:
+        downloader._cache_load()
+    todo = []
+    for ck, entry in reversed(list(downloader._cache.items())):
+        if "meta" not in entry and ("x.com/" in ck or "twitter.com/" in ck):
+            todo.append((ck, entry))
+        if len(todo) >= limit:
+            break
+    if not todo:
+        return 0
+    sem = asyncio.Semaphore(8)
+
+    async def one(ck):
+        async with sem:
+            return await asyncio.to_thread(downloader.x_meta, ck.rsplit("|", 1)[0])
+    metas = await asyncio.gather(*(one(ck) for ck, _ in todo), return_exceptions=True)
+    n = 0
+    for (ck, entry), meta in zip(todo, metas):
+        entry["meta"] = meta if isinstance(meta, dict) else {}
+        n += 1
+    downloader.cache_save()
+    return n
 
 
 def candidates(uid, key) -> list[dict]:

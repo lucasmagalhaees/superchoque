@@ -359,7 +359,7 @@ async def _after_deliver(bot, user_id: int, msgs: list, post: dict) -> None:
         for i, m in enumerate(msgs):
             if m.video:
                 t = f"{title} ({i + 1}/{len(msgs)})" if len(msgs) > 1 and title else title
-                podcast.remember_video(user_id, m.video, t)
+                podcast.remember_video(user_id, m.video, t, post.get("author", ""))
         key = podcast.active_feed(user_id)
         if podcast.is_series(key) and podcast.series_auto(key) and can(user_id, "audio"):
             items = podcast.recent_for(user_id, key, limit=len(msgs))
@@ -457,7 +457,9 @@ async def deliver(bot, chat_id: int, url: str, source: str, user_id: int, qualit
             stats.record(user_id, source, size)
             if part:
                 f.unlink(missing_ok=True)  # já foi: libera o disco antes da próxima parte
-        cache_put(key, {"ids": [m.video.file_id for m in msgs if m.video], "caption": caption, "post": post})
+        cache_put(key, {"ids": [m.video.file_id for m in msgs if m.video], "caption": caption, "post": post,
+                        "meta": {"durs": [getattr(m.video, "duration", 0) or 0 for m in msgs if m.video],
+                                 "author": post.get("author", ""), "ts": time.time(), "parts": True}})
         await _after_deliver(bot, user_id, msgs, post)
         return msgs
     finally:

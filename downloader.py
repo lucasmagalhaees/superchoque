@@ -195,6 +195,21 @@ def _x_videos_from_apis(status_id: str) -> tuple[list[dict], dict]:
     raise RuntimeError("sem vídeo nas APIs: " + "; ".join(errors))
 
 
+def x_meta(url: str) -> dict:
+    """Duração (s) de cada vídeo, autor e data do post do X, pelo fxtwitter. {} se não der."""
+    m = re.search(r"/status/(\d+)", url)
+    if not m:
+        return {}
+    try:
+        t = _http_json(f"https://api.fxtwitter.com/status/{m.group(1)}").get("tweet") or {}
+    except Exception:
+        return {}
+    vids = (t.get("media") or {}).get("videos", [])
+    return {"durs": [float(v.get("duration") or 0) for v in vids],
+            "author": (t.get("author") or {}).get("screen_name", ""),
+            "ts": t.get("created_timestamp") or 0}
+
+
 def _x_fallback(url: str, workdir: Path, quality: str, audio_only: bool) -> tuple[list[Path], dict]:
     m = re.search(r"/status/(\d+)", url)
     if not m:
@@ -420,6 +435,10 @@ def cache_put(url: str, entry: dict) -> None:
     _cache[url] = entry
     while len(_cache) > CACHE_MAX:  # mais antigo sai (dict mantém ordem de inserção)
         _cache.pop(next(iter(_cache)))
+    cache_save()
+
+
+def cache_save() -> None:
     CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = CACHE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(_cache))
