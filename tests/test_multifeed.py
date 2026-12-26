@@ -115,7 +115,7 @@ def test_pagina_assistir_e_miniatura(tmp_path):
     ep = podcast._state["episodes"][s][-1]
     assert podcast._thumb_path(s, ep).exists()
     html = podcast.watch_html(s, podcast._token(s))
-    assert "Temporada 1" in html and "Série &lt;Web&gt;" in html and "</script>\"" not in html
+    assert '"season": 1' in html and "Série &lt;Web&gt;" in html and "Piloto <\\/script>" in html
     assert f"/media/{podcast._token(s)}/{ep['file']}" in html
 
 
@@ -173,3 +173,13 @@ def test_duplicado_por_impressao_digital(tmp_path):
     gone = asyncio.run(podcast.dedupe(s))
     assert [e["id"] for e in gone] == ["zz"]
     assert [e["episode"] for e in podcast._state["episodes"][s]] == [1, 2]
+
+
+
+def test_link_do_feed_vira_pagina_no_navegador():
+    from aiohttp.test_utils import make_mocked_request
+    req = make_mocked_request("GET", "/feed/x.xml", headers={"Accept": "text/html,application/xhtml+xml,*/*"})
+    assert podcast._wants_html(req)
+    for acc in ("application/rss+xml", "*/*", ""):
+        assert not podcast._wants_html(make_mocked_request("GET", "/feed/x.xml", headers={"Accept": acc}))
+    assert not podcast._wants_html(make_mocked_request("GET", "/feed/x.xml?rss=1", headers={"Accept": "text/html"}))

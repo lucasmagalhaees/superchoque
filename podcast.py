@@ -639,11 +639,21 @@ def _rss(uid: str, token: str, owner: str) -> str:
     )
 
 
+def _wants_html(request) -> bool:
+    """Navegador pede text/html primeiro; app de podcast pede rss/xml ou */*. ?rss força o XML."""
+    if "rss" in request.query:
+        return False
+    accept = request.headers.get("Accept", "")
+    return accept.startswith("text/html") or ("text/html" in accept and "xml" not in accept.split(",")[0])
+
+
 async def http_feed(request: web.Request) -> web.Response:
     token = request.match_info["token"]
     uid = _uid_by_token(token)
     if not uid:
         raise web.HTTPNotFound()
+    if _wants_html(request):  # abriu o link no navegador: mostra a página de assistir, não o XML
+        return await http_watch(request)
     return web.Response(
         text=_rss(uid, token, _state.get("owners", {}).get(str(owner_of(uid))) or ""),
         content_type="application/rss+xml", charset="utf-8",
@@ -803,54 +813,15 @@ def _fmt_dur(sec) -> str:
 
 
 def watch_html(key: str, token: str) -> str:
-    from html import escape as h
-    import json as _json
-    series = is_series(key)
+    import watchpage
     eps = list(_state["episodes"].get(key, []))
-    if series:
-        eps.sort(key=lambda e: (e.get("season", 1), e.get("episode", 0), e["ts"]))
+    if cover_path(key):
+        cover = f"/cover/{token}.jpg"
+    elif eps and eps[0].get("mime", "").startswith("video"):
+        cover = f"/thumb/{token}/{eps[0]['id']}.jpg"
     else:
-        eps.sort(key=lambda e: e["ts"], reverse=True)
-    items = [{"id": e["id"], "src": f"/media/{token}/{e['file']}", "title": e["title"],
-              "video": e.get("mime", "").startswith("video"), "dur": _fmt_dur(e.get("duration")),
-              "season": e.get("season"), "thumb": f"/thumb/{token}/{e['id']}.jpg"} for e in eps]
-    cards, last_season = [], None
-    for i, it in enumerate(items):
-        if series and it["season"] != last_season:
-            last_season = it["season"]
-            cards.append(f"<h2>Temporada {h(str(last_season))}</h2>")
-        pic = (f"<img loading=lazy src='{h(it['thumb'])}' alt=''>" if it["video"] else "<div class=aud>🎧</div>")
-        cards.append(f"<button class=ep data-i='{i}'>{pic}<span class=t>{h(it['title'])}</span>"
-                     f"<span class=d>{h(it['dur'])}</span></button>")
-    title = h(feed_name(key))
-    data = _json.dumps(items).replace("</", "<\\/")
-    return f"""<!DOCTYPE html><html lang=pt-br><head><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1"><title>{title}</title>
-<meta name=robots content=noindex><style>
-:root{{color-scheme:dark}}body{{margin:0;font:15px/1.4 system-ui,sans-serif;background:#0f1115;color:#e8e8ea}}
-header{{padding:14px 16px;position:sticky;top:0;background:#0f1115ee;backdrop-filter:blur(6px);z-index:2}}
-h1{{font-size:18px;margin:0}}#player{{width:100%;max-height:62vh;background:#000;display:none}}
-#now{{padding:8px 16px;color:#aab;display:none}}main{{padding:0 12px 40px}}
-h2{{font-size:15px;color:#9aa;margin:18px 4px 8px}}
-.ep{{display:flex;gap:10px;align-items:center;width:100%;text-align:left;background:#181b22;border:0;
-color:inherit;border-radius:10px;padding:8px;margin:6px 0;cursor:pointer;font:inherit}}
-.ep.on{{outline:2px solid #6c8cff}}.ep img,.aud{{width:120px;aspect-ratio:16/9;object-fit:cover;border-radius:6px;
-background:#222;flex:none;display:flex;align-items:center;justify-content:center;font-size:26px}}
-.t{{flex:1}}.d{{color:#99a;font-variant-numeric:tabular-nums}}</style></head><body>
-<header><h1>{'📺' if series else '🎧'} {title}</h1></header>
-<video id=player controls playsinline preload=metadata></video><div id=now></div>
-<main>{''.join(cards) or '<p>Nenhum episódio ainda.</p>'}</main>
-<script>
-const items={data};const p=document.getElementById('player'),now=document.getElementById('now');let cur=-1;
-function play(i){{if(i<0||i>=items.length)return;cur=i;const it=items[i];p.style.display='block';now.style.display='block';
-p.src=it.src;p.poster=it.video?it.thumb:'';p.play().catch(()=>{{}});now.textContent='▶️ '+it.title;
-document.querySelectorAll('.ep').forEach(b=>b.classList.toggle('on',+b.dataset.i===i));
-try{{localStorage.setItem('last-{h(token)}',String(i))}}catch(e){{}}window.scrollTo({{top:0,behavior:'smooth'}});}}
-document.querySelectorAll('.ep').forEach(b=>b.onclick=()=>play(+b.dataset.i));
-p.addEventListener('ended',()=>{{if({'true' if series else 'false'})play(cur+1)}});
-setInterval(()=>fetch(location.pathname+'/ping',{{method:'POST'}}).then(r=>{{if(r.status==429){{p.pause();
-now.style.display='block';now.textContent='📺 Lotado agora: tenta de novo daqui a pouco.'}}}}).catch(()=>{{}}),30000);
-</script></body></html>"""
+        cover = "/cover.jpg"
+    return watchpage.render(feed_name(key), token, is_series(key), eps, cover, time.time())
 
 
 async def http_watch(request: web.Request) -> web.StreamResponse:
