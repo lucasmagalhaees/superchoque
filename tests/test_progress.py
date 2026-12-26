@@ -18,7 +18,7 @@ def test_barra_e_render():
 def test_ffmpeg_reporta_fracao(tmp_path):
     seen = []
     out = tmp_path / "o.mp4"
-    progress.ffmpeg_run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:d=4",
+    progress.ffmpeg_run(["ffmpeg", "-v", "error", "-y", "-re", "-f", "lavfi", "-i", "testsrc=size=160x120:d=4",
                          "-c:v", "libx264", "-preset", "ultrafast", str(out)], 4, seen.append)
     assert out.exists() and seen[-1] == 1.0 and any(0 < f < 1 for f in seen)
     with pytest.raises(subprocess.CalledProcessError):
