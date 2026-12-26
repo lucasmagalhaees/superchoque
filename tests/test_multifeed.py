@@ -8,6 +8,11 @@ import feedui
 import podcast
 
 
+@pytest.fixture(autouse=True)
+def sem_stats(monkeypatch):
+    monkeypatch.setattr(podcast.stats, "record", lambda *a, **k: None)
+
+
 def test_varios_feeds_e_ativo():
     uid = 6100
     assert podcast.user_feeds(uid) == ["6100"] and podcast.active_feed(uid) == "6100"
@@ -76,7 +81,7 @@ def test_recentes_filtra_por_duracao_e_ja_na_serie():
     podcast.set_series_opt(s, min_minutes=20)
     assert [r["unique"] for r in podcast.recent_for(uid, s)] == ["u3"]
     text, kb = feedui.recent_page(uid, {"u3"})
-    assert "✅ 30min · Live 3" in str(kb.inline_keyboard)
+    assert "✅ 1 · 30:00" in str(kb.inline_keyboard) and "Live 3" in text
 
 
 def test_historico_do_cache_entra_na_lista():
@@ -91,3 +96,24 @@ def test_historico_do_cache_entra_na_lista():
     assert all(r["dur"] is None for r in h)
     assert sorted(h, key=lambda r: r["ts"])[0]["title"] == "Velho 1"  # mais antigo entra primeiro
     assert podcast.history_for(4321, podcast.create_feed(4321, "X", "series")) == []  # outro usuário: só salvos
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="sem ffmpeg")
+def test_pagina_assistir_e_miniatura(tmp_path):
+    uid = 6400
+    s = podcast.create_feed(uid, "Série <Web>", "series")
+    f = tmp_path / "v.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:d=3",
+                    "-c:v", "libx264", "-preset", "ultrafast", str(f)], check=True)
+
+    async def edit(*a, **k):
+        pass
+    w = tmp_path / "w"
+    w.mkdir()
+    msg = asyncio.run(podcast.ingest_video(s, f, w, "Piloto </script>", edit))
+    assert "/v/" in msg
+    ep = podcast._state["episodes"][s][-1]
+    assert podcast._thumb_path(s, ep).exists()
+    html = podcast.watch_html(s, podcast._token(s))
+    assert "Temporada 1" in html and "Série &lt;Web&gt;" in html and "</script>\"" not in html
+    assert f"/media/{podcast._token(s)}/{ep['file']}" in html

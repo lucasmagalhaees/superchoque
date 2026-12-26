@@ -38,7 +38,8 @@ def feed_page(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     lines = [
         ("📺 " if series else "🎧 ") + (podcast.feed_name(k) if "." in k else "Seu feed"),
         "",
-        f"🔗 {podcast.feed_url(k)}",
+        f"▶️ Assistir no navegador: {podcast.watch_url(k)}",
+        f"🔗 Feed (app de podcast): {podcast.feed_url(k)}",
         "",
     ]
     if series:
@@ -366,6 +367,11 @@ async def on_feeds_button(update: Update, context: ContextTypes.DEFAULT_TYPE, da
     elif act == "r":  # lista de recentes pra marcar
         context.user_data["pick"] = set()
         await q.answer()
+        await _edit(q, ("🔎 Buscando duração e autor dos vídeos…", InlineKeyboardMarkup([])))
+        try:
+            await podcast.fill_history_meta(uid, podcast.active_feed(uid))
+        except Exception:
+            log.exception("falha buscando dados dos vídeos antigos")
         await _edit(q, recent_page(uid, set()))
     elif act == "t":  # marca/desmarca
         pick = context.user_data.setdefault("pick", set())
@@ -422,23 +428,47 @@ async def on_feeds_button(update: Update, context: ContextTypes.DEFAULT_TYPE, da
         await _edit(q, feeds_page(uid))
 
 
+def _hms(sec) -> str:
+    if sec is None:
+        return "?"
+    sec = int(sec)
+    return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
+
+
+def _when(ts) -> str:
+    if not ts:
+        return ""
+    from datetime import datetime, timedelta, timezone
+    return datetime.fromtimestamp(ts, timezone(timedelta(hours=-3))).strftime("%d/%m")
+
+
 def recent_page(uid: int, pick: set) -> tuple[str, InlineKeyboardMarkup]:
     k = podcast.active_feed(uid)
     items = podcast.candidates(uid, k)
     mins = podcast.series_min_minutes(k)
     if not items:
-        return (f"📺 Nenhum vídeo recente {'com ' + str(mins) + ' min ou mais ' if mins else ''}fora da série.\n\n"
+        return (f"📺 Nenhum vídeo {'com ' + str(mins) + ' min ou mais ' if mins else ''}fora da série.\n\n"
                 "Os vídeos que o bot te mandar aparecem aqui.",
                 InlineKeyboardMarkup([[_btn("⬅️ Voltar", "epl:0")]]))
-    rows = []
-    for r in items:
+    lines = [f"📺 Pôr em “{podcast.feed_name(k)}” (temporada {podcast.season(k)})",
+             f"{'Só ≥ ' + str(mins) + ' min · ' if mins else ''}marca os números embaixo; entram do mais antigo "
+             "pro mais novo.", ""]
+    btns = []
+    for n, r in enumerate(items, 1):
         mark = "✅" if r["unique"] in pick else "⬜"
-        dur = "🕘" if r["dur"] is None else f"{int(r['dur'] // 60)}min"
-        rows.append([_btn(f"{mark} {dur} · {r['title'][:40]}", f"fd:t:{r['unique']}")])
+        info = [f"⏱️ {_hms(r['dur'])}"]
+        if r.get("author"):
+            info.append(f"@{r['author']}")
+        when = _when(r.get("posted") or (0 if r.get("old") else r.get("ts")))
+        if when:
+            info.append(when)
+        if r.get("old"):
+            info.append("🕘 antigo")
+        lines.append(f"{mark} {n}. {r['title'][:90]}\n      {' · '.join(info)}")
+        btns.append(_btn(f"{mark} {n} · {_hms(r['dur'])}", f"fd:t:{r['unique']}"))
+    rows = [btns[i:i + 3] for i in range(0, len(btns), 3)]
     rows.append([_btn("☑️ Marcar todos", "fd:T"), _btn(f"➕ Adicionar ({len(pick)})", "fd:go")])
     rows.append([_btn("⬅️ Voltar", "epl:0")])
-    return (f"📺 Últimos vídeos que o bot te mandou ({'≥ ' + str(mins) + ' min, ' if mins else ''}fora da série).\n"
-            f"Marca os que vão pra “{podcast.feed_name(k)}” (entram na temporada {podcast.season(k)}, "
-            "do mais antigo pro mais novo):"
-            + ("\n\n🕘 = de antes (histórico do bot): a duração é checada na hora, curto demais é pulado."
-               if any(r["dur"] is None for r in items) else ""), InlineKeyboardMarkup(rows))
+    if any(r["dur"] is None for r in items):
+        lines.append("\n? = duração desconhecida: é checada na hora de adicionar (curto demais é pulado).")
+    return "\n".join(lines)[:4000], InlineKeyboardMarkup(rows)
