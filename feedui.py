@@ -54,6 +54,10 @@ def feed_page(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
         lines += ["", "Toca num episódio pra renomear, fixar ou apagar:"]
     if series:
         lines.append("🖼️ Capa: manda uma foto aqui.")
+        if podcast.is_public(k):
+            tok = podcast._token(k)
+            lines.append(f"🌍 Público: qualquer um com o link de assistir vê · 👀 {podcast.viewers_now(tok)}/"
+                         f"{podcast.max_viewers(k)} agora")
     rows = [[_btn(_fmt_ep(k, ep), f"ep:o:{ep['id']}:{page}")]
             for ep in eps[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]]
     if pages > 1:
@@ -68,6 +72,9 @@ def feed_page(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
         rows.append([_btn("➕ Pôr vídeos recentes / do histórico", "fd:r")])
         rows.append([_btn(f"⏱️ Só vídeos ≥ {podcast.series_min_minutes(k)} min", "fd:mm"),
                      _btn(f"🤖 Automático: {'✅' if podcast.series_auto(k) else '❌'}", "fd:au")])
+        mv = podcast.feed_meta(k).get("max_viewers")
+        rows.append([_btn(f"🌍 Público: {'✅' if podcast.is_public(k) else '❌'}", "fd:pb"),
+                     _btn(f"👥 Até {podcast.max_viewers(k)}{' (auto)' if not mv else ''} juntos", "fd:mv")])
         rows.append([_btn(f"➕ Nova temporada ({podcast.season(k) + 1})", "fd:se"),
                      _btn("✏️ Renomear série", "fd:rn")])
     elif "." in k:
@@ -407,6 +414,23 @@ async def on_feeds_button(update: Update, context: ContextTypes.DEFAULT_TYPE, da
         podcast.set_series_opt(k, auto=on)
         await q.answer(f"🤖 Ligado: vídeo ≥ {podcast.series_min_minutes(k)} min que o bot te mandar entra sozinho"
                        if on else "🤖 Desligado", show_alert=on)
+        await _edit(q, feed_page(uid))
+    elif act == "pb":
+        k = podcast.active_feed(uid)
+        on = not podcast.is_public(k)
+        podcast.set_series_opt(k, public=on)
+        await q.answer(f"🌍 Público: manda o link ▶️ Assistir pra quem quiser. Até {podcast.max_viewers(k)} "
+                       "assistem juntos; quem chegar com a lotação cheia espera vagar." if on else
+                       "🔒 Privado de novo", show_alert=on)
+        await _edit(q, feed_page(uid))
+    elif act == "mv":  # auto → 1 → 2 → 3 → 5 → 10 → auto
+        k = podcast.active_feed(uid)
+        opts = [0, 1, 2, 3, 5, 10]
+        cur = podcast.feed_meta(k).get("max_viewers") or 0
+        nxt = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else 0
+        podcast.set_series_opt(k, max_viewers=nxt)
+        await q.answer(f"👥 Até {podcast.max_viewers(k)} ao mesmo tempo" + (" (calculado pelo peso dos vídeos)"
+                                                                          if not nxt else ""))
         await _edit(q, feed_page(uid))
     elif act == "se":
         k = podcast.active_feed(uid)
