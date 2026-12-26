@@ -756,7 +756,8 @@ async def http_media(request: web.Request) -> web.StreamResponse:
         # ou de Wi-Fi pra 4G não é barrado; outro aparelho/app no mesmo período é.
         device = ua or ip
         cur = _active.get(token)
-        if cur and cur["device"] != device and now - cur["seen"] < LOCK_MINUTES * 60:
+        # TV/AirPlay/Chromecast na mesma casa (mesmo IP) não conta como outro lugar
+        if cur and cur["device"] != device and cur["ip"] != ip and now - cur["seen"] < LOCK_MINUTES * 60:
             stats.record_blocked(owner_of(uid))
             await _alert_share(uid, cur["ip"], ip)
             raise web.HTTPForbidden(text="Esse feed já está em uso em outro dispositivo.")

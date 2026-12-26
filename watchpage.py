@@ -45,6 +45,11 @@ main{max-width:1100px;margin:auto;padding:4px 14px 60px}
 #bar .t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #bar button{background:#ffffff26;color:#fff;border:0;border-radius:8px;padding:8px 12px;font:600 14px system-ui;cursor:pointer}
 #nx{position:absolute;right:16px;bottom:80px;display:none;background:#fff;color:#000;border:0;border-radius:8px;padding:12px 18px;font:700 15px system-ui;cursor:pointer}
+@media(min-width:900px){#list{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:18px}
+.ep{flex-direction:column;align-items:stretch;padding:0;gap:8px;background:none!important}
+.ep .num{display:none}.ep .th{width:100%;transition:transform .15s}.ep:hover .th{transform:scale(1.04)}
+.info{padding:0 2px}.hero{min-height:44vh}.hero img.cov{width:150px;height:150px}}
+#tv{display:none}.en{display:none}@media(min-width:900px){.en{display:inline}}
 #full{display:none;position:fixed;inset:0;z-index:20;background:var(--bg);padding:30px;text-align:center}
 </style></head><body>
 <section class=hero><div class=bg style="background-image:url('__COVER__')"></div><div class=in>
@@ -52,8 +57,10 @@ main{max-width:1100px;margin:auto;padding:4px 14px 60px}
 <div><h1>__TITLE__</h1><div class=meta id=meta></div><div class=cta>
 <button class="btn play" id=go>▶ Assistir</button></div></div></div></section>
 <main><div class=tabs id=tabs></div><div id=list></div></main>
-<div id=pl><div id=bar><button id=cl>✕</button><span class=t id=pt></span><button id=nb>Próximo ⏭</button></div>
-<video id=vid controls playsinline preload=metadata></video><audio id=aud controls preload=metadata></audio>
+<div id=pl><div id=bar><button id=cl>✕</button><span class=t id=pt></span><button id=tv>📺 TV</button>
+<button id=nb>Próximo ⏭</button></div>
+<video id=vid controls playsinline preload=metadata x-webkit-airplay=allow></video>
+<audio id=aud controls preload=metadata x-webkit-airplay=allow></audio>
 <button id=nx></button></div>
 <div id=full><h2>📺 Lotado</h2><p>Tem gente demais assistindo agora. Tentando de novo…</p></div>
 <script>
@@ -81,7 +88,7 @@ function draw(){
    <div class=num>${D.series?e.ep:''}</div>
    <div class=th style="${e.video?`background-image:url('${e.thumb}')`:''}">${e.video?'':'🎧'}<div class=ov>▶</div>
    <div class=pb style="width:${Math.round(seen(e)*100)}%"></div></div>
-   <div class=info><b>${esc(e.title)}</b><small>${fmt(e.dur)}${e.new?'<span class=new>NOVO</span>':''}${seen(e)>.92?' · ✓ visto':''}</small></div></div>`).join('')
+   <div class=info><b>${esc(e.title)}</b><small>${D.series?`<span class=en>Ep ${e.ep} · </span>`:''}${fmt(e.dur)}${e.new?'<span class=new>NOVO</span>':''}${seen(e)>.92?' · ✓ visto':''}</small></div></div>`).join('')
    :'<p class=empty>Nenhum episódio ainda.</p>';
   document.querySelectorAll('.ep').forEach(d=>{d.onclick=()=>play(+d.dataset.i);d.onkeydown=k=>{if(k.key==='Enter')play(+d.dataset.i)}});
 }
@@ -103,6 +110,16 @@ function play(i){
   if(document.fullscreenEnabled&&e.video&&innerWidth<800)m.requestFullscreen?.().catch(()=>{});
 }
 function close(){const m=media();if(eps[cur])ls.set('p'+eps[cur].id,m.currentTime);m.pause();clearInterval(timer);$('pl').classList.remove('on');draw()}
+// 📺 TV: AirPlay (Safari no iPhone/Mac) ou Chromecast/Smart TV (Chrome no Android, Remote Playback API)
+function tvSetup(){const v=$('vid'),b=$('tv');
+  if(window.WebKitPlaybackTargetAvailabilityEvent){
+    v.addEventListener('webkitplaybacktargetavailabilitychanged',ev=>{b.style.display=ev.availability==='available'?'':'none'});
+    b.textContent='📺 AirPlay';b.onclick=()=>media().webkitShowPlaybackTargetPicker();
+  }else if(v.remote&&v.remote.watchAvailability){
+    v.remote.watchAvailability(a=>{b.style.display=a?'':'none'}).catch(()=>{b.style.display=''});
+    b.textContent='📺 Transmitir';b.onclick=()=>media().remote.prompt().catch(()=>{});
+  }}
+tvSetup();
 $('cl').onclick=close;$('nb').onclick=()=>play(cur+1);$('nx').onclick=()=>play(cur+1);
 ['vid','aud'].forEach(id=>$(id).addEventListener('ended',()=>{ls.set('p'+eps[cur].id,eps[cur].dur);if(cur+1<eps.length)play(cur+1);else close()}));
 document.addEventListener('keydown',k=>{if(k.key==='Escape'&&$('pl').classList.contains('on'))close()});
