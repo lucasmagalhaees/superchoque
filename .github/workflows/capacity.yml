@@ -1,0 +1,26 @@
+name: Capacidade
+
+# Aumenta o volume /data (não dá pra diminuir depois). Rodar em Actions → Capacidade → Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      volume_gb:
+        description: "Novo tamanho do volume /data em GB (só aumenta)"
+        required: true
+        default: "20"
+
+jobs:
+  extend:
+    runs-on: ubuntu-latest
+    environment: superchoque
+    steps:
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Aumentar volume
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          set -e
+          ID=$(flyctl volumes list -a superchoquebot --json | jq -r '.[] | select(.name=="data") | .id' | head -1)
+          echo "volume: $ID"
+          flyctl volumes extend "$ID" -s "${{ inputs.volume_gb }}" -a superchoquebot --yes
+          flyctl volumes list -a superchoquebot

@@ -73,6 +73,8 @@ async def post_init(app) -> None:
         BotCommand("seguir", "Seguir canal do YouTube (Shorts novos chegam sozinhos)"),
         BotCommand("seguindo", "Canais que você segue"),
         BotCommand("cota", "Quanto você já usou"),
+        BotCommand("meusfeeds", "📚 Meus feeds e séries (criar, trocar o ativo)"),
+        BotCommand("temporada", "🗂️ Temporada da série ativa"),
         BotCommand("clonar", "📚 Clonar um feed de podcast pronto"),
         BotCommand("ajuda", "Comandos e dicas"),
     ]
@@ -146,6 +148,8 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(on_media_button, pattern=r"^(q|va|vf|uq|uc|uf|fg|gf|st|sv|rs|sr|sp|un):"))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(CommandHandler("feed", only_allowed(need_perm("audio", feedui.cmd_feed))))
+    app.add_handler(CommandHandler("meusfeeds", only_allowed(need_perm("audio", feedui.cmd_feeds))))
+    app.add_handler(CommandHandler("temporada", only_allowed(need_perm("audio", feedui.cmd_season))))
     app.add_handler(CommandHandler("clonar", only_allowed(need_perm("audio", feedmodels.cmd_clone))))
     app.add_handler(CommandHandler("congelar", feedmodels.cmd_freeze))
     app.add_handler(CommandHandler("feedlimpar", only_allowed(need_perm("audio", podcast.cmd_feed_clear))))
@@ -154,6 +158,10 @@ def main() -> None:
     app.add_handler(MessageHandler(
         filters.AUDIO | filters.VOICE | filters.Document.AUDIO, only_allowed(podcast.on_audio),
     ))
+    # vídeo/foto no privado: vira episódio / capa da série ativa
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.VIDEO | filters.Document.VIDEO),
+                                   only_allowed(podcast.on_video)))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.PHOTO, only_allowed(podcast.on_photo)))
     app.add_handler(InlineQueryHandler(on_inline))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle))
     log.info("bot no ar (admin: %s, liberados: %d, api: %s)", ADMIN_ID, len(USERS["approved"]),

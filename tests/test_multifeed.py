@@ -1,0 +1,60 @@
+import asyncio
+import shutil
+import subprocess
+
+import pytest
+
+import feedui
+import podcast
+
+
+def test_varios_feeds_e_ativo():
+    uid = 6100
+    assert podcast.user_feeds(uid) == ["6100"] and podcast.active_feed(uid) == "6100"
+    k = podcast.create_feed(uid, "Histórias", "podcast")
+    assert podcast.active_feed(uid) == k and podcast.owner_of(k) == uid
+    assert podcast.feed_url(k) != podcast.feed_url(uid)
+    s = podcast.create_feed(uid, "Minha Série", "series")
+    assert podcast.user_feeds(uid) == ["6100", k, s] and podcast.is_series(s) and podcast.ttl_days(s) == 0
+    podcast.set_active(uid, k)
+    text, kb = feedui.feeds_page(uid)
+    assert "● 🎧 Histórias" in str(kb.inline_keyboard)
+    assert podcast.delete_feed(k) and podcast.active_feed(uid) == "6100"
+    assert not podcast.delete_feed("6100")  # principal não apaga
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="sem ffmpeg")
+def test_serie_com_temporadas_no_rss(tmp_path):
+    uid = 6200
+    s = podcast.create_feed(uid, "Lost", "series")
+
+    def video(name, secs):
+        f = tmp_path / name
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc=size=160x120:d={secs}",
+                        "-c:v", "libx264", "-preset", "ultrafast", str(f)], check=True)
+        return f
+
+    async def edit(*a, **k):
+        pass
+
+    async def go():
+        for i in range(2):
+            w = tmp_path / f"w{i}"
+            w.mkdir()
+            await podcast.ingest_video(s, video(f"a{i}.mp4", 2 + i), w, "", edit)
+        podcast.set_season(s, 2)
+        w = tmp_path / "w9"
+        w.mkdir()
+        await podcast.ingest_video(s, video("b.mp4", 5), w, "O retorno", edit)
+    asyncio.run(go())
+    eps = podcast._state["episodes"][s]
+    assert [(e["season"], e["episode"]) for e in eps] == [(1, 1), (1, 2), (2, 1)]
+    assert eps[-1]["title"] == "T2E1 · O retorno" and eps[-1]["mime"] == "video/mp4"
+    xml = podcast._rss(s, podcast._token(s), "@x")
+    assert "<itunes:type>serial</itunes:type>" in xml and "<itunes:season>2</itunes:season>" in xml
+    assert "<title>Lost</title>" in xml and 'type="video/mp4"' in xml
+
+
+def test_titulo_do_episodio_tira_marcador_de_parte():
+    assert podcast.series_title("🎞️ Episódio 2/6\n\nLive do fulano\nmais texto", None) == "Live do fulano"
+    assert podcast.series_title(None, "S01E03 - Piloto.mp4") != ""
