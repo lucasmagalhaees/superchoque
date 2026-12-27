@@ -75,6 +75,7 @@ async def post_init(app) -> None:
         BotCommand("seguir", "Seguir canal do YouTube (Shorts novos chegam sozinhos)"),
         BotCommand("seguindo", "Canais que você segue"),
         BotCommand("cota", "Quanto você já usou"),
+        BotCommand("tv", "🍿 Superchoque TV: assistir no navegador/TV"),
         BotCommand("meusfeeds", "📚 Meus feeds e séries (criar, trocar o ativo)"),
         BotCommand("temporada", "🗂️ Temporada da série ativa"),
         BotCommand("clonar", "📚 Clonar um feed de podcast pronto"),
@@ -151,6 +152,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(CommandHandler("feed", only_allowed(need_perm("audio", feedui.cmd_feed))))
     app.add_handler(CommandHandler("meusfeeds", only_allowed(need_perm("audio", feedui.cmd_feeds))))
+    app.add_handler(CommandHandler("tv", only_allowed(need_perm("audio", tv.cmd_tv))))
     app.add_handler(CommandHandler("temporada", only_allowed(need_perm("audio", feedui.cmd_season))))
     app.add_handler(CommandHandler("clonar", only_allowed(need_perm("audio", feedmodels.cmd_clone))))
     app.add_handler(CommandHandler("congelar", feedmodels.cmd_freeze))

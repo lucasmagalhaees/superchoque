@@ -111,6 +111,11 @@ def help_text(uid: int, bot_username: str = "") -> str:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    arg = (context.args or [""])[0]
+    if arg.startswith("tv_") and is_allowed(update.effective_user.id) and can(update.effective_user.id, "audio"):
+        import tv
+        await tv.on_start_login(update, context, arg[3:])
+        return
     if not is_allowed(update.effective_user.id):
         await request_access(update, context)
         return
