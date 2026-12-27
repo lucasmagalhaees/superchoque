@@ -10,6 +10,7 @@ from telegram.ext import (
 
 import feedmodels
 import feedui
+import pagewatch
 import tv
 import backup
 import breaker
@@ -60,6 +61,7 @@ async def post_init(app) -> None:
     asyncio.get_running_loop().create_task(jobs.heartbeat_loop())
     asyncio.get_running_loop().create_task(backup.backup_loop(app))
     asyncio.get_running_loop().create_task(follows.follow_loop(app))
+    asyncio.get_running_loop().create_task(pagewatch.watch_loop(app))
     await jobq.resume(app.bot)  # retoma o que um deploy/restart interrompeu
     # menu de comandos do "/": usuários veem o básico, o admin vê tudo
     from telegram import BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat
@@ -146,6 +148,7 @@ def main() -> None:
     app.add_handler(CommandHandler("baixar", cmd_download_group))
     app.add_handler(CommandHandler("seguir", only_allowed(follows.cmd_follow)))  # checa yt/audio lá dentro
     app.add_handler(CommandHandler("seguindo", only_allowed(follows.cmd_following)))
+    app.add_handler(CommandHandler("programacao", pagewatch.cmd_schedule))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     # botões dos usuários (qualidade, só o áudio, pro feed) antes do roteador geral
     app.add_handler(CallbackQueryHandler(on_media_button, pattern=r"^(q|va|vf|uq|uc|uf|fg|pg|gf|st|sv|rs|sr|sp|un|rf):"))

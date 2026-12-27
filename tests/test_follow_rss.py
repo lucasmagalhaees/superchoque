@@ -43,3 +43,25 @@ def test_avisa_so_episodio_novo(monkeypatch):
     text, kb = follows.following_page(9001)
     assert "🎧 Bunker Cast" in str(kb.inline_keyboard) and "segredo" not in text
     follows._all().pop(fid)
+
+
+def test_seguir_colado_como_codigo_ou_link_solto(monkeypatch):
+    import types
+
+    import handlers
+    called = []
+
+    async def fake_follow(update, context):
+        called.append(list(context.args))
+    monkeypatch.setattr(follows, "cmd_follow", fake_follow)
+
+    async def run(text):
+        msg = types.SimpleNamespace(text=text, caption=None, reply_to_message=None,
+                                    reply_text=lambda *a, **k: asyncio.sleep(0))
+        from telegram import User
+        upd = types.SimpleNamespace(message=msg, effective_user=User(id=1, first_name="L", is_bot=False),
+                                    effective_chat=types.SimpleNamespace(type="private", id=1))
+        await handlers.handle(upd, types.SimpleNamespace(args=None, user_data={}, bot=None))
+    asyncio.run(run("/seguir https://bnkr.in/rss/abc.xml"))
+    asyncio.run(run("https://bnkr.in/rss/abc.xml"))
+    assert called == [["https://bnkr.in/rss/abc.xml"], ["https://bnkr.in/rss/abc.xml"]]

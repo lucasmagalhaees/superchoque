@@ -165,8 +165,9 @@ async def cmd_follow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     uid = update.effective_user.id
     if not context.args:
         await update.message.reply_text(
-            "📡 Usa assim: /seguir @canal (ou o link do canal, ou de qualquer Shorts dele).\n"
-            "Todo Shorts novo do canal chega aqui sozinho. Lista: /seguindo")
+            "📡 Usa assim:\n• /seguir @canal (YouTube): todo Shorts novo chega aqui\n"
+            "• /seguir <link do RSS>: te aviso quando sair episódio novo do podcast\n"
+            "(ou só cola o link do RSS aqui). Lista: /seguindo")
         return
     if len(following(uid)) >= MAX_PER_USER:
         await update.message.reply_text(f"📡 Limite de {MAX_PER_USER} canais. Para de seguir algum em /seguindo.")
