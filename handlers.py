@@ -289,6 +289,44 @@ def _status_editor(bot, chat_id, status_id):
     return edit
 
 
+def _post_kb(user_id: int, url: str, lid: str):
+    """Botões do post sem vídeo: ⭐ favorito, 📤 outro chat, 🔖 guardar."""
+    from telegram import InlineKeyboardButton, SwitchInlineQueryChosenChat
+    rows = [[InlineKeyboardButton("📤 Mandar em outro chat", switch_inline_query_chosen_chat=SwitchInlineQueryChosenChat(
+        query=url, allow_user_chats=True, allow_group_chats=True, allow_channel_chats=True))],
+        [_btn("🔖 Guardar pra depois", f"sv:{lid}")]]
+    fav = groups.favorite(user_id)
+    if fav:
+        rows.insert(0, [_btn(f"⭐ Mandar pra {fav['title'][:30]}", f"pg:{lid}")])
+    return _kb(rows)
+
+
+async def _try_post(bot, p: dict, edit) -> bool:
+    """Tweet sem vídeo: manda o post (texto/fotos) com os botões. True = mandou."""
+    import posts
+    url, user_id = p["url"], p["user_id"]
+    post = await asyncio.to_thread(posts.fetch, url)
+    if not post or post.get("has_video") or not (post.get("text") or post.get("photos")):
+        return False
+    lid = link_id(url, "x")
+    kb = None if p.get("group") else _post_kb(user_id, url, lid)
+    msgs = await posts.send(bot, p["chat_id"], post, kb, sender=public_name(user_id) if p.get("group") else None,
+                            reply_to=p.get("reply_to"))
+    posts.remember_ids(lid, post, msgs)
+    if p.get("status_id"):
+        try:
+            await bot.delete_message(p["chat_id"], p["status_id"])
+        except Exception:
+            pass
+    stats.record(user_id, "x", 0)
+    if not p.get("group") and get_pref(user_id, "fav_auto") and groups.favorite(user_id):
+        try:
+            await posts.send(bot, groups.favorite(user_id)["id"], posts.get(lid), sender=public_name(user_id))
+        except Exception:
+            log.exception("falha no envio automático do post pro favorito")
+    return True
+
+
 async def _job_video(bot, p: dict, resumed: bool) -> None:
     edit = _status_editor(bot, p["chat_id"], p.get("status_id"))
     user_id, url, source = p["user_id"], p["url"], p["source"]
@@ -303,9 +341,16 @@ async def _job_video(bot, p: dict, resumed: bool) -> None:
                                                    allow_group_chats=True, allow_channel_chats=True))]])
         else:
             kb = _video_kb(user_id, url, source, quality)
-        sent = await deliver(bot, p["chat_id"], url, source, user_id, quality,
-                             edit=edit, reply_to=p.get("reply_to"), kb=kb)
+        try:
+            sent = await deliver(bot, p["chat_id"], url, source, user_id, quality,
+                                 edit=edit, reply_to=p.get("reply_to"), kb=kb)
+        except (yt_dlp.utils.DownloadError, RuntimeError):
+            if source == "x" and await _try_post(bot, p, edit):
+                return
+            raise
         if not sent:
+            if source == "x" and await _try_post(bot, p, edit):
+                return
             await edit("Esse post não tem vídeo (ou não consegui achar).")
             return
         if p.get("status_id"):
@@ -621,6 +666,21 @@ async def on_media_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         import follows
         await follows.unfollow_button(q, uid, rest[0])
         return
+    if kind == "pg":  # ⭐ post sem vídeo pro favorito
+        import posts
+        post = posts.get(rest[0])
+        fav = groups.favorite(uid)
+        if not post or not fav:
+            await q.answer("Você não tem favorito. Manda /favorito." if post else "Esse post expirou, manda o link de novo.",
+                           show_alert=True)
+            return
+        try:
+            await posts.send(context.bot, fav["id"], post, sender=public_name(uid))
+            await q.answer(f"⭐ Mandado pra {fav['title']}!")
+        except Exception:
+            log.exception("falha ao mandar post pro favorito")
+            await q.answer("❌ Não consegui mandar. O bot ainda tá no grupo?", show_alert=True)
+        return
     if kind == "fg":  # ⭐ mandar pro grupo favorito
         try:
             title = await groups.send_to_favorite(context.bot, uid, public_name(uid),
@@ -641,7 +701,9 @@ async def on_media_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await q.answer("Esse botão expirou. Manda o link de novo.", show_alert=True)
         return
     if kind == "sv":  # 🔖 salvar / tirar
-        title = (q.message.caption or "").split("\n")[0] or tools._title_for(rest[0])
+        import posts
+        post = posts.get(rest[0])
+        title = posts.title(post) if post else (q.message.caption or "").split("\n")[0] or tools._title_for(rest[0])
         on = tools.toggle_saved(uid, rest[0], title)
         await q.answer("🔖 Salvo! Vê em /salvos" if on else "Tirado dos salvos")
         return
@@ -659,6 +721,11 @@ async def on_media_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     reply_to = q.message.message_id
 
     if kind == "rs":  # reenviar (busca / salvos)
+        import posts
+        post = posts.get(rest[0])
+        if post:  # post sem vídeo guardado: manda de novo na hora, com os botões
+            await posts.send(context.bot, chat_id, post, _post_kb(uid, url, rest[0]))
+            return
         status = await context.bot.send_message(chat_id, "⏬ Mandando…")
         await jobq.run("video", context.bot, {
             "chat_id": chat_id, "user_id": uid, "url": url, "source": source,
@@ -775,6 +842,21 @@ async def on_inline(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     quality = m.group(1) if m and m.group(1) in QUALITIES else _quality_for(uid)
     if quality == "ask":
         quality = DEFAULT_QUALITY
+    import posts
+    post = posts.by_url(url) if source == "x" else None
+    if post and not cache_get(cache_key(url, quality)):
+        from telegram import InlineQueryResultCachedPhoto
+        cap = posts.caption(post, public_name(uid))
+        if post.get("ids"):
+            results = [InlineQueryResultCachedPhoto(id=str(i), photo_file_id=fid, title=posts.title(post),
+                                                    caption=cap if i == 0 else None)
+                       for i, fid in enumerate(post["ids"])]
+        else:
+            results = [InlineQueryResultArticle(id="0", title=posts.title(post), description=post.get("text", "")[:100],
+                                                input_message_content=InputTextMessageContent(
+                                                    cap, disable_web_page_preview=True))]
+        await iq.answer(results, cache_time=60, is_personal=True)
+        return
     key = cache_key(url, quality)
     cached = cache_get(key)
     if cached:

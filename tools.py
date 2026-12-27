@@ -256,8 +256,8 @@ def saved_page(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
         nav.append(_btn("▶️", f"sp:{page + 1}"))
     if nav:
         rows.append(nav)
-    text = (f"🔖 Seus salvos ({len(items)})\n\nToca pra receber de novo." if items else
-            "🔖 Nada salvo ainda. Toca em 🔖 Salvar embaixo de um vídeo.")
+    text = (f"🔖 Seus salvos ({len(items)})\n\nToca pra receber de novo (com o botão ⭐ pra disparar no grupo)."
+            if items else "🔖 Nada salvo ainda. Toca em 🔖 Salvar embaixo de um vídeo ou post.")
     return text, _kb(rows)
 
 
