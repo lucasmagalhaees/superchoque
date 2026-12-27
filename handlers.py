@@ -213,8 +213,19 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await tools.maybe_cut(update, context):  # resposta a um vídeo com "0:10-0:25"
         return
     text = update.message.text or update.message.caption or ""
+    import follows
+    # "/seguir …" colado com formatação (código) chega sem marcação de comando: trata igual
+    if re.match(r"^\s*/seguir\b", text):
+        context.args = text.split()[1:]
+        await follows.cmd_follow(update, context)
+        return
     links = find_links(text)
     if not links:
+        rss = re.search(r"https?://\S+", text)
+        if rss and follows.is_rss_ref(rss.group(0)) and re.search(r"(\.xml|/rss|/feed)", rss.group(0), re.I):
+            context.args = [rss.group(0)]  # link de RSS solto: já segue
+            await follows.cmd_follow(update, context)
+            return
         await update.message.reply_text("Não achei link do X, YouTube Shorts, TikTok nem Instagram aí.")
         return
 
