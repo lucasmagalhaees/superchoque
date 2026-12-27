@@ -108,19 +108,124 @@ async def check_once(bot, force: bool = False) -> str:
     first = "sigs" not in st
     old = set(st.get("sigs", []))
     new_ids = {_sig(x) for x in segs} - old
-    st.update(sigs=sigs, text=text, expired_warned=False)
+    st.update(sigs=sigs, text=text, segs=segs, expired_warned=False)
     _save(st)
     if first:
-        await bot.send_message(ADMIN_ID, f"📅 Vigiando a programação do Bunker. Quando sair coisa nova, eu te aviso.\n\n{text}")
+        await bot.send_message(ADMIN_ID, f"📅 Vigiando a programação do Bunker. Quando sair coisa nova, eu te aviso.\n\n"
+                                         f"{text}\n\n🔔 Toca pra ser lembrado 1 h e 30 min antes:",
+                               reply_markup=remind_kb(segs))
         return "primeira leitura"
     if new_ids:
         novos = [x for x in segs if _sig(x) in new_ids]
         msg = ("📅 Programação nova no Bunker!\n\n🆕 " + "\n🆕 ".join(fmt_segment(x) for x in
                sorted(novos, key=lambda x: (x.get("date", ""), x.get("time", ""))))
                + f"\n\nSemana completa:\n{text}\n\n🔗 {BASE}/schedule")
-        await bot.send_message(ADMIN_ID, msg[:4000], disable_web_page_preview=True)
+        await bot.send_message(ADMIN_ID, (msg[:3800] + "\n\n🔔 Toca pra ser lembrado 1 h e 30 min antes:"),
+                               disable_web_page_preview=True, reply_markup=remind_kb(segs))
         return "mudou"
     return "sem mudança"
+
+
+# ---------------------------------------------------------------- 🔔 lembretes (1 h e 30 min antes)
+REMIND_BEFORE = (60, 30)  # minutos
+
+
+def _start(seg: dict):
+    from datetime import datetime, timedelta, timezone
+    try:
+        d = datetime.fromisoformat(f"{seg['date']}T{str(seg.get('time') or '00:00:00')[:8]}")
+    except Exception:
+        return None
+    return d.replace(tzinfo=timezone(timedelta(hours=-3)))
+
+
+def reminders() -> dict:
+    return _state().get("reminders", {})
+
+
+def toggle_reminder(seg: dict) -> bool:
+    st = _state()
+    rem = st.setdefault("reminders", {})
+    key = str(seg["id"])
+    if key in rem:
+        rem.pop(key)
+        on = False
+    else:
+        rem[key] = {"seg": seg, "sent": []}
+        on = True
+    _save(st)
+    return on
+
+
+def remind_kb(segs: list[dict]):
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    import time as _t
+    rem = reminders()
+    rows = []
+    for seg in sorted(segs, key=lambda x: (x.get("date", ""), x.get("time", ""))):
+        start = _start(seg)
+        if start and start.timestamp() < _t.time():
+            continue  # já passou
+        mark = "🔔" if str(seg["id"]) in rem else "🔕"
+        rows.append([InlineKeyboardButton(f"{mark} {fmt_segment(seg)}"[:60], callback_data=f"bk:{seg['id']}")])
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
+async def on_button(q, context, data: str) -> None:
+    """bk:<id> liga/desliga o lembrete daquele programa."""
+    seg_id = data.split(":", 1)[1]
+    segs = _state().get("segs", [])
+    seg = next((s for s in segs if str(s.get("id")) == seg_id), None) or reminders().get(seg_id, {}).get("seg")
+    if not seg:
+        await q.answer("Esse programa não tá mais na agenda.", show_alert=True)
+        return
+    on = toggle_reminder(seg)
+    await q.answer(f"🔔 Vou te lembrar 1 h e 30 min antes: {seg.get('title')}" if on else "🔕 Lembrete tirado",
+                   show_alert=on)
+    try:
+        await q.edit_message_reply_markup(remind_kb(segs or [seg]))
+    except Exception:
+        pass
+
+
+async def remind_tick(bot, now: float | None = None) -> int:
+    """Manda os lembretes que chegaram na hora. Usa o horário mais novo da agenda (se mudou)."""
+    import time as _t
+    now = now or _t.time()
+    st = _state()
+    rem = st.get("reminders", {})
+    latest = {str(s.get("id")): s for s in st.get("segs", [])}
+    sent = 0
+    for key, r in list(rem.items()):
+        seg = latest.get(key, r["seg"])
+        r["seg"] = seg
+        start = _start(seg)
+        if not start:
+            continue
+        left = (start.timestamp() - now) / 60
+        if left < -10:  # já começou faz tempo: some
+            rem.pop(key)
+            continue
+        for m in REMIND_BEFORE:
+            if m not in r["sent"] and left <= m and left > -5:
+                r["sent"].append(m)
+                when = "1 hora" if m == 60 else f"{m} min"
+                await bot.send_message(ADMIN_ID, f"⏰ Daqui a {when}: {seg.get('title')}\n"
+                                                 f"{fmt_segment(seg)}\n\n🔗 {BASE}",
+                                       disable_web_page_preview=True)
+                sent += 1
+                break  # um aviso por vez (se o bot voltou atrasado, não manda os dois juntos)
+    _save(st)
+    return sent
+
+
+async def remind_loop(app) -> None:
+    while True:
+        try:
+            await remind_tick(app.bot)
+        except Exception:
+            log.exception("erro nos lembretes da programação")
+        await asyncio.sleep(60)
 
 
 async def watch_loop(app) -> None:
@@ -145,6 +250,10 @@ async def cmd_schedule(update, context) -> None:
                                         'fly secrets set "BNKR_COOKIE=$(Get-Clipboard)" -a superchoquebot')
         return
     res = await check_once(context.bot)
-    text = _state().get("text", "")
-    await update.message.reply_text((f"📅 Programação ({res}):\n\n{text}" if text else f"📅 {res}")[:4000],
-                                    disable_web_page_preview=True)
+    st = _state()
+    text = st.get("text", "")
+    kb = remind_kb(st.get("segs", []))
+    await update.message.reply_text(
+        ((f"📅 Programação ({res}):\n\n{text}" if text else f"📅 {res}")[:3800]
+         + ("\n\n🔔 Toca num programa pra ser lembrado 1 h e 30 min antes:" if kb else "")),
+        disable_web_page_preview=True, reply_markup=kb)
