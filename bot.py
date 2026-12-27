@@ -148,7 +148,7 @@ def main() -> None:
     app.add_handler(CommandHandler("seguindo", only_allowed(follows.cmd_following)))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     # botões dos usuários (qualidade, só o áudio, pro feed) antes do roteador geral
-    app.add_handler(CallbackQueryHandler(on_media_button, pattern=r"^(q|va|vf|uq|uc|uf|fg|gf|st|sv|rs|sr|sp|un):"))
+    app.add_handler(CallbackQueryHandler(on_media_button, pattern=r"^(q|va|vf|uq|uc|uf|fg|pg|gf|st|sv|rs|sr|sp|un):"))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(CommandHandler("feed", only_allowed(need_perm("audio", feedui.cmd_feed))))
     app.add_handler(CommandHandler("meusfeeds", only_allowed(need_perm("audio", feedui.cmd_feeds))))
