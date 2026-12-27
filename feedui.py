@@ -39,8 +39,8 @@ def feed_page(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     lines = [
         ("📺 " if series else "🎧 ") + (podcast.feed_name(k) if "." in k else "Seu feed"),
         "",
-        f"▶️ Assistir: {podcast.nice_url(k)}",
-        f"🍿 Superchoque TV (todas as séries, entra pelo Telegram): {tv.home_url()}",
+        f"🍿 Assistir no navegador: toca em ▶️ embaixo (já entra logado) · site: "
+        f"{tv.home_url().rstrip('/').replace('https://', '')}",
         f"🔗 Feed (app de podcast): {podcast.feed_url(k)}",
         "",
     ]
@@ -82,6 +82,9 @@ def feed_page(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
                      _btn("✏️ Renomear série", "fd:rn")])
     elif "." in k:
         rows.append([_btn("✏️ Renomear feed", "fd:rn")])
+    nice = podcast.nice_url(k)
+    rows.append([InlineKeyboardButton("▶️ Assistir no navegador (já logado)",
+                                         url=tv.magic_link(uid, nice.replace(podcast.PUBLIC_URL, "") or "/"))])
     rows.append([_btn(f"👀 Assistindo agora ({len(podcast.watching(k))})", "fd:w"),
                  _btn(f"📚 Meus feeds ({n_feeds})", "fd:l")])
     pend = podcast.pending_optimize(k)

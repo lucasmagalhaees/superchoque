@@ -104,3 +104,23 @@ def test_login_pelo_telegram_sem_chave_na_url():
     asyncio.run(go())
     assert tv._prog(uid)[f"{s}e1"]["t"] == 77
     assert len(tv.user_sessions(uid)) == 1 and tv.revoke_all(uid) == 1
+
+
+def test_link_magico_do_telegram_ja_entra_logado():
+    uid = 7400
+    s = podcast.create_feed(uid, "Lives", "series")
+    _ep(s, 1)
+    link = tv.magic_link(uid, "/serie/lives")
+    path = link.replace(podcast.PUBLIC_URL, "")
+
+    async def go():
+        app = web.Application()
+        tv.setup(app)
+        async with TestClient(TestServer(app)) as c:
+            r = await c.get(path, allow_redirects=False)
+            assert r.status == 302 and r.headers["Location"] == "/serie/lives" and "tvs" in r.cookies
+            c.session.cookie_jar.update_cookies({"tvs": r.cookies["tvs"].value})
+            assert (await c.get("/serie/lives")).status == 200
+            r2 = await c.get(path, allow_redirects=False)          # vale uma vez só
+            assert r2.status == 302 and r2.headers["Location"] == "/" and "tvs" not in r2.cookies
+    asyncio.run(go())
