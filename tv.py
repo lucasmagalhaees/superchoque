@@ -76,7 +76,13 @@ def public_slugs() -> dict[str, str]:
     return out
 
 
-def home_url(uid) -> str:
+def home_url(uid=None) -> str:
+    """A TV é o endereço principal do site: entra pelo Telegram, sem chave na URL."""
+    return f"{podcast.PUBLIC_URL}/"
+
+
+def key_url(uid) -> str:
+    """Link com chave (pra quem não quer logar, ex.: smart TV sem Telegram por perto)."""
     return f"{podcast.PUBLIC_URL}/tv/{home_token(uid)}"
 
 
@@ -90,7 +96,7 @@ def series_url(key) -> str:
     uid = podcast.owner_of(key)
     for s, k in slugs(uid).items():
         if k == key:
-            return f"{home_url(uid)}/{s}"
+            return f"{podcast.PUBLIC_URL}/serie/{s}"
     return podcast.watch_url(key)
 
 
@@ -179,8 +185,9 @@ box-shadow:0 6px 20px #0008;transition:transform .15s}.po:hover .img{transform:s
 __BODY__</body></html>"""
 
 
-def home_html(uid) -> str:
-    tok = home_token(uid)
+def home_html(uid, base: str | None = None) -> str:
+    """base=None: logado por cookie (URLs sem chave: /serie/<nome>). Senão o prefixo /tv/<chave>."""
+    sp = (lambda slug: f"/serie/{slug}") if base is None else (lambda slug: f"{base}/{slug}")
     sl = {k: s for s, k in slugs(uid).items()}
     parts = []
     cont = continue_list(uid)
@@ -189,7 +196,7 @@ def home_html(uid) -> str:
         e, key = c["ep"], c["feed"]
         title = _TAG.sub("", e["title"])
         se = f"T{e['season']}:E{e['episode']} · " if e.get("episode") and podcast.is_series(key) else ""
-        url = f"/tv/{tok}/{sl.get(key, '')}?ep={e['id']}"
+        url = f"{sp(sl.get(key, ''))}?ep={e['id']}"
         bg = f"/thumb/{podcast._token(key)}/{e['id']}.jpg" if e.get("mime", "").startswith("video") else _cover(key)
         parts.append(
             f"<a class=hero href='{escape(url, True)}'><div class=bg style=\"background-image:url('{escape(bg, True)}')\">"
@@ -203,7 +210,7 @@ def home_html(uid) -> str:
                 th = f"/thumb/{podcast._token(key)}/{e['id']}.jpg" if e.get("mime", "").startswith("video") \
                     else _cover(key)
                 cards.append(
-                    f"<a class=cw href='/tv/{tok}/{sl.get(key, '')}?ep={e['id']}'><div class=th "
+                    f"<a class=cw href='{sp(sl.get(key, ''))}?ep={e['id']}'><div class=th "
                     f"style=\"background-image:url('{escape(th, True)}')\"><div class=pb><i style='width:"
                     f"{100 * c['t'] / c['dur']:.0f}%'></i></div></div><b>{escape(_TAG.sub('', e['title']))}</b>"
                     f"<small>{escape(_display(key))} · falta {_fmt(c['dur'] - c['t'])}</small></a>")
@@ -220,7 +227,7 @@ def home_html(uid) -> str:
         info = f"{len(eps)} ep" + (f" · {seasons} temp." if seasons > 1 else "") + (f" · {seen} vistos" if seen else "")
         tag = "<span class=tag>🌍 pública</span>" if podcast.is_public(key) else (
             "<span class=tag>🎧 áudio</span>" if not series else "")
-        posters.append(f"<a class=po href='/tv/{tok}/{sl[key]}'><div class=img style=\"background-image:"
+        posters.append(f"<a class=po href='{sp(sl[key])}'><div class=img style=\"background-image:"
                        f"url('{escape(_cover(key), True)}')\">{tag}<span>{escape(_display(key))}</span></div>"
                        f"<small>{info}</small></a>")
     parts.append("<h3>Minhas séries e feeds</h3>"
@@ -229,8 +236,9 @@ def home_html(uid) -> str:
     return _HOME.replace("__BODY__", "".join(parts))
 
 
-def series_html(uid, key: str, start: str | None = None) -> str:
-    tok = home_token(uid)
+def series_html(uid, key: str, start: str | None = None, base: str | None = None) -> str:
+    home = base or "/"
+    sp = (lambda slug: f"/serie/{slug}") if base is None else (lambda slug: f"{base}/{slug}")
     sl = slugs(uid)
     me = next(s for s, k in sl.items() if k == key)
     prog = _prog(uid)
@@ -238,10 +246,10 @@ def series_html(uid, key: str, start: str | None = None) -> str:
     mine = [(p["ts"], i) for i, p in prog.items() if p.get("feed") == key and i in eps_ids]
     last = {"ep": max(mine)[1], "feed": key} if mine else {}
     extra = {
-        "home": f"/tv/{tok}", "feed": key, "save": f"/tv/{tok}/p", "start": start,
+        "home": home, "feed": key, "save": (base or "") + "/p", "start": start,
         "prog": {i: p["t"] for i, p in prog.items() if i in eps_ids},
         "last": last.get("ep") if last.get("feed") == key else None,
-        "others": [{"name": _display(k), "url": f"/tv/{tok}/{s}", "me": s == me} for s, k in sl.items()],
+        "others": [{"name": _display(k), "url": sp(s), "me": s == me} for s, k in sl.items()],
     }
     return _watch(key, extra)
 
@@ -250,6 +258,200 @@ def _watch(key: str, extra: dict | None = None) -> str:
     token = podcast._token(key)
     eps = list(podcast._state["episodes"].get(key, []))
     return watchpage.render(_display(key), token, podcast.is_series(key), eps, _cover(key), time.time(), extra)
+
+
+# ---------------------------------------------------------------- 🔐 login pelo Telegram (sem chave na URL)
+# A página mostra um QR / botão "Entrar com o Telegram" → abre o bot com /start tv_<código> → a pessoa
+# toca ✅ no bot → a página (que fica perguntando) recebe um cookie de sessão e vira a TV dela.
+SESSION_DAYS = 180
+LOGIN_TTL = 600
+_pending: dict[str, dict] = {}   # código -> {"ts", "uid" (None até aprovar)}
+
+
+def _sessions() -> dict:
+    return _st().setdefault("sessions", {})
+
+
+def session_uid(request) -> str | None:
+    sid = request.cookies.get("tvs")
+    sess = _sessions().get(sid) if sid else None
+    if not sess or time.time() - sess["ts"] > SESSION_DAYS * 86400:
+        return None
+    if time.time() - sess.get("seen", 0) > 3600:  # renova "visto" de hora em hora (sem salvar toda hora)
+        sess["seen"] = time.time()
+        podcast._save()
+    return sess["uid"]
+
+
+def new_login(device: str = "", ip: str = "") -> str:
+    now = time.time()
+    for c in [c for c, p in _pending.items() if now - p["ts"] > LOGIN_TTL]:
+        _pending.pop(c)
+    code = secrets.token_urlsafe(9)
+    _pending[code] = {"ts": now, "uid": None, "device": device, "ip": ip}
+    return code
+
+
+def pending_info(code: str) -> dict | None:
+    p = _pending.get(code)
+    return p if p and time.time() - p["ts"] <= LOGIN_TTL and not p["uid"] else None
+
+
+async def on_start_login(update, context, code: str) -> None:
+    """/start tv_<código>: confirma no bot antes de entrar (mostra qual aparelho tá pedindo)."""
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    p = pending_info(code)
+    if not p:
+        await update.message.reply_text("⌛ Esse código de entrada expirou. Recarrega a página da TV e tenta de novo.")
+        return
+    ip = p["ip"].rsplit(".", 1)[0] + ".x" if p["ip"].count(".") == 3 else p["ip"][:14]
+    await update.message.reply_text(
+        f"📺 Entrar na Superchoque TV?\n\nAparelho: {podcast._ua_name(p['device'])} · IP {ip}\n\n"
+        "Só confirma se foi você que abriu a página agora.",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Entrar", callback_data=f"tvok:{code}"),
+                                            InlineKeyboardButton("❌ Não fui eu", callback_data="tvno")]]))
+
+
+async def on_login_button(update, context) -> None:
+    q = update.callback_query
+    if q.data == "tvno":
+        await q.answer()
+        await q.edit_message_text("❌ Entrada recusada.")
+        return
+    ok = approve_login(q.data.split(":", 1)[1], update.effective_user.id)
+    await q.answer("✅ Pronto!" if ok else "Expirou, recarrega a página.")
+    await q.edit_message_text("✅ Entrou! A página da TV já abre sozinha." if ok else
+                              "⌛ Código expirado. Recarrega a página da TV e tenta de novo.")
+
+
+async def cmd_tv(update, context) -> None:
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    uid = update.effective_user.id
+    n = len(user_sessions(uid))
+    rows = [[InlineKeyboardButton(f"🔌 Desconectar os {n} aparelho(s)", callback_data="tvout")]] if n else []
+    await update.message.reply_text(
+        f"🍿 Superchoque TV: {home_url()}\n\nAbre no navegador (celular, PC ou TV) e entra com o Telegram: "
+        f"toca no botão ou aponta a câmera pro QR, e confirma aqui.\n\n📱 Aparelhos conectados: {n}\n\n"
+        f"Sem Telegram por perto (ex.: navegador da smart TV)? Link com chave: {key_url(uid)}",
+        reply_markup=InlineKeyboardMarkup(rows) if rows else None, disable_web_page_preview=True)
+
+
+async def on_logout_button(update, context) -> None:
+    q = update.callback_query
+    n = revoke_all(update.effective_user.id)
+    await q.answer(f"🔌 {n} desconectado(s)")
+    await q.edit_message_text(f"🔌 {n} aparelho(s) desconectado(s). Pra voltar, é só entrar de novo.")
+
+
+def approve_login(code: str, uid) -> bool:
+    p = _pending.get(code)
+    if not p or time.time() - p["ts"] > LOGIN_TTL:
+        return False
+    p["uid"] = str(uid)
+    return True
+
+
+def user_sessions(uid) -> list[tuple[str, dict]]:
+    return sorted(((s, v) for s, v in _sessions().items() if v["uid"] == str(uid)), key=lambda kv: -kv[1]["ts"])
+
+
+def revoke_all(uid) -> int:
+    gone = [s for s, v in _sessions().items() if v["uid"] == str(uid)]
+    for s in gone:
+        _sessions().pop(s)
+    podcast._save()
+    return len(gone)
+
+
+def _bot_username() -> str:
+    app = getattr(podcast, "_tg_app", None)
+    return getattr(getattr(app, "bot", None), "username", None) or "superherostaticbot"
+
+
+def _qr_svg(text: str) -> str:
+    try:
+        import io
+
+        import segno
+        buf = io.BytesIO()
+        segno.make(text, error="m").save(buf, kind="svg", scale=6, border=2, dark="#000", light="#fff",
+                                         xmldecl=False, svgns=True)
+        return buf.getvalue().decode()
+    except Exception:
+        return ""
+
+
+_LOGIN = r"""<!DOCTYPE html><html lang=pt-br><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1"><meta name=robots content=noindex>
+<meta name=theme-color content="#0b0b0f"><title>Superchoque TV</title><style>
+:root{color-scheme:dark}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+background:radial-gradient(circle at 50% 0,#3a0a0e,#0b0b0f 60%);color:#f2f2f5;font:16px/1.5 system-ui,-apple-system,sans-serif}
+.box{text-align:center;padding:28px;max-width:420px}h1{color:#e50914;letter-spacing:1px;margin:0 0 6px}
+p{color:#b9b9c6}.qr{background:#fff;border-radius:14px;padding:10px;display:inline-block;margin:14px 0}
+.qr svg{display:block;width:220px;height:220px}
+.btn{display:inline-block;background:#29a9eb;color:#fff;text-decoration:none;border-radius:10px;padding:13px 22px;font-weight:700}
+small{color:#77778a}#ok{display:none;color:#6fdc8c;font-weight:700}</style></head><body><div class=box>
+<h1>SUPERCHOQUE</h1><p>Entra com o Telegram pra ver as suas séries.</p>
+<a class=btn href="__TG__">✈️ Entrar com o Telegram</a>
+<div class=qr>__QR__</div>
+<p><small>No PC ou na TV: aponta a câmera do celular pro código.<br>No bot, toca em ✅ Entrar.</small></p>
+<p id=ok>✅ Pronto! Abrindo…</p></div>
+<script>
+const code="__CODE__";
+setInterval(()=>fetch('/login/'+code).then(r=>{if(r.status===200){document.getElementById('ok').style.display='block';
+location.replace('/'+location.search)}else if(r.status===410)location.reload()}).catch(()=>{}),2000);
+</script></body></html>"""
+
+
+def login_html(request=None) -> str:
+    code = new_login(request.headers.get("User-Agent", "") if request else "",
+                     podcast._client_ip(request) if request else "")
+    tg = f"https://t.me/{_bot_username()}?start=tv_{code}"
+    return (_LOGIN.replace("__TG__", escape(tg, True)).replace("__QR__", _qr_svg(tg))
+            .replace("__CODE__", code))
+
+
+async def http_root(request: web.Request) -> web.Response:
+    uid = session_uid(request)
+    if not uid:
+        return _html(login_html(request))
+    return _html(home_html(uid))
+
+
+async def http_login_poll(request: web.Request) -> web.Response:
+    code = request.match_info["code"]
+    p = _pending.get(code)
+    if not p or time.time() - p["ts"] > LOGIN_TTL:
+        return web.Response(status=410)
+    if not p["uid"]:
+        return web.Response(status=202)
+    _pending.pop(code)
+    sid = secrets.token_urlsafe(24)
+    _sessions()[sid] = {"uid": p["uid"], "ts": time.time(), "seen": time.time(),
+                        "ua": request.headers.get("User-Agent", "")[:120]}
+    podcast._save()
+    resp = web.json_response({"ok": True})
+    resp.set_cookie("tvs", sid, max_age=SESSION_DAYS * 86400, httponly=True, secure=True, samesite="Lax")
+    return resp
+
+
+async def http_serie(request: web.Request) -> web.Response:
+    uid = session_uid(request)
+    if not uid:
+        raise web.HTTPFound("/")
+    key = slugs(uid).get(request.match_info["slug"])
+    if not key:
+        raise web.HTTPFound("/")
+    return _html(series_html(uid, key, request.query.get("ep")))
+
+
+async def http_logout(request: web.Request) -> web.Response:
+    sid = request.cookies.get("tvs")
+    if sid and _sessions().pop(sid, None):
+        podcast._save()
+    resp = web.HTTPFound("/")
+    resp.del_cookie("tvs")
+    raise resp
 
 
 # ---------------------------------------------------------------- rotas
@@ -263,7 +465,7 @@ async def http_home(request: web.Request) -> web.Response:
     uid = _uid_by_home(request.match_info["home"])
     if not uid:
         raise web.HTTPNotFound()
-    return _html(home_html(uid))
+    return _html(home_html(uid, f"/tv/{request.match_info['home']}"))
 
 
 async def http_series(request: web.Request) -> web.Response:
@@ -271,11 +473,11 @@ async def http_series(request: web.Request) -> web.Response:
     key = slugs(uid).get(request.match_info["slug"]) if uid else None
     if not key:
         raise web.HTTPNotFound()
-    return _html(series_html(uid, key, request.query.get("ep")))
+    return _html(series_html(uid, key, request.query.get("ep"), f"/tv/{request.match_info['home']}"))
 
 
 async def http_progress(request: web.Request) -> web.Response:
-    uid = _uid_by_home(request.match_info["home"])
+    uid = _uid_by_home(request.match_info["home"]) if "home" in request.match_info else session_uid(request)
     if not uid:
         raise web.HTTPNotFound()
     try:
@@ -299,6 +501,11 @@ async def http_public(request: web.Request) -> web.Response:
 
 def setup(app: web.Application) -> None:
     app.add_routes([
+        web.get("/", http_root),
+        web.get("/login/{code}", http_login_poll),
+        web.get("/serie/{slug}", http_serie),
+        web.post("/p", http_progress),
+        web.get("/sair", http_logout),
         web.get("/tv/{home}", http_home),
         web.get("/tv/{home}/{slug}", http_series),
         web.post("/tv/{home}/p", http_progress),

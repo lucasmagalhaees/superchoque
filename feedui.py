@@ -14,7 +14,7 @@ from users import can, is_allowed
 log = logging.getLogger("x-video-bot.feedui")
 
 PAGE_SIZE = 8
-USER_PREFIXES = ("myopt", "noop_user", "ep:", "epl:", "mq:", "mql", "mfz", "fd:")
+USER_PREFIXES = ("myopt", "noop_user", "ep:", "epl:", "mq:", "mql", "mfz", "fd:", "tvok:", "tvno", "tvout")
 
 
 def _btn(text: str, data: str) -> InlineKeyboardButton:
@@ -40,7 +40,7 @@ def feed_page(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
         ("📺 " if series else "🎧 ") + (podcast.feed_name(k) if "." in k else "Seu feed"),
         "",
         f"▶️ Assistir: {podcast.nice_url(k)}",
-        f"🍿 Minha TV (todas as séries): {tv.home_url(uid)}",
+        f"🍿 Superchoque TV (todas as séries, entra pelo Telegram): {tv.home_url()}",
         f"🔗 Feed (app de podcast): {podcast.feed_url(k)}",
         "",
     ]
@@ -211,6 +211,12 @@ async def on_user_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         context.user_data["freeze_name"] = True
         await q.answer()
         await q.message.reply_text("🧊 Qual o nome desse modelo? Manda o nome aqui (ou “cancelar”).")
+        return
+    if data.startswith(("tvok:", "tvno")):
+        await tv.on_login_button(update, context)
+        return
+    if data == "tvout":
+        await tv.on_logout_button(update, context)
         return
     if data.startswith(("mq:", "mql")):
         import feedmodels
