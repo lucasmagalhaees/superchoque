@@ -53,3 +53,25 @@ def test_pega_token_da_sessao_e_chama_api(monkeypatch):
         assert False
     except pagewatch.Expired:
         pass
+
+
+def test_lembrete_1h_e_30min_antes(monkeypatch, tmp_path):
+    monkeypatch.setattr(pagewatch, "FILE", tmp_path / "pw.json")
+    seg = {"id": 200, "title": "Live do Ano", "date": "2026-12-31", "time": "21:00:00", "liveCategory": {"label": "X"}}
+    pagewatch._save({"segs": [seg]})
+    assert pagewatch.toggle_reminder(seg) is True
+    start = pagewatch._start(seg).timestamp()
+    sent = []
+
+    class Bot:
+        async def send_message(self, chat, text, **k):
+            sent.append(text)
+    tick = lambda t: asyncio.run(pagewatch.remind_tick(Bot(), now=t))  # noqa: E731
+    assert tick(start - 2 * 3600) == 0
+    assert tick(start - 59 * 60) == 1 and "Daqui a 1 hora" in sent[-1]
+    assert tick(start - 50 * 60) == 0                      # não repete
+    assert tick(start - 29 * 60) == 1 and "30 min" in sent[-1]
+    assert tick(start + 20 * 60) == 0 and pagewatch.reminders() == {}  # passou: some
+    # botão liga/desliga e só mostra o que não passou
+    kb = pagewatch.remind_kb([seg])
+    assert kb is None or "Live do Ano" in str(kb.inline_keyboard)

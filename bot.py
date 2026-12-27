@@ -62,6 +62,7 @@ async def post_init(app) -> None:
     asyncio.get_running_loop().create_task(backup.backup_loop(app))
     asyncio.get_running_loop().create_task(follows.follow_loop(app))
     asyncio.get_running_loop().create_task(pagewatch.watch_loop(app))
+    asyncio.get_running_loop().create_task(pagewatch.remind_loop(app))
     await jobq.resume(app.bot)  # retoma o que um deploy/restart interrompeu
     # menu de comandos do "/": usuários veem o básico, o admin vê tudo
     from telegram import BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat

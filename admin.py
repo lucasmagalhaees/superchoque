@@ -398,6 +398,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             pass
         return
 
+    if data.startswith("bk:"):  # 🔔 lembrete da programação do Bunker
+        import pagewatch
+        await pagewatch.on_button(q, context, data)
+        return
     if data.startswith(("mca:", "mcr:", "mt")):  # 🧊 modelos de feed
         import feedmodels
         await feedmodels.on_admin_button(q, context, data)
