@@ -328,12 +328,17 @@ async def cmd_tv(update, context) -> None:
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup
     uid = update.effective_user.id
     n = len(user_sessions(uid))
-    rows = [[InlineKeyboardButton(f"🔌 Desconectar os {n} aparelho(s)", callback_data="tvout")]] if n else []
+    rows = [[InlineKeyboardButton("🍿 Abrir a TV (já entra logado)", url=magic_link(uid))]]
+    if n:
+        rows.append([InlineKeyboardButton(f"🔌 Desconectar os {n} aparelho(s)", callback_data="tvout")])
     await update.message.reply_text(
-        f"🍿 Superchoque TV: {home_url()}\n\nAbre no navegador (celular, PC ou TV) e entra com o Telegram: "
-        f"toca no botão ou aponta a câmera pro QR, e confirma aqui.\n\n📱 Aparelhos conectados: {n}\n\n"
-        f"Sem Telegram por perto (ex.: navegador da smart TV)? Link com chave: {key_url(uid)}",
-        reply_markup=InlineKeyboardMarkup(rows) if rows else None, disable_web_page_preview=True)
+        "🍿 Superchoque TV\n\n"
+        "• Daqui do Telegram (iPad, celular): toca no botão embaixo, já abre logado. O botão vale 1 vez por "
+        "15 min; depois disso o navegador fica lembrando de você.\n"
+        f"• De qualquer navegador (PC, TV): {home_url().rstrip('/').replace('https://', '')} → Entrar com o "
+        "Telegram (QR) → ✅ aqui.\n\n"
+        f"📱 Aparelhos conectados: {n}",
+        reply_markup=InlineKeyboardMarkup(rows), disable_web_page_preview=True)
 
 
 async def on_logout_button(update, context) -> None:
@@ -349,6 +354,41 @@ def approve_login(code: str, uid) -> bool:
         return False
     p["uid"] = str(uid)
     return True
+
+
+# 🔗 link mágico: o bot manda um link que já entra logado (vale 1 vez, por 15 min)
+MAGIC_TTL = 900
+_magic: dict[str, dict] = {}
+
+
+def magic_link(uid, next_path: str = "/") -> str:
+    now = time.time()
+    for t in [t for t, m in _magic.items() if now - m["ts"] > MAGIC_TTL]:
+        _magic.pop(t)
+    tok = secrets.token_urlsafe(18)
+    _magic[tok] = {"uid": str(uid), "ts": now, "next": next_path if next_path.startswith("/") else "/"}
+    return f"{podcast.PUBLIC_URL}/entrar/{tok}"
+
+
+def _new_session(uid: str, request) -> str:
+    sid = secrets.token_urlsafe(24)
+    _sessions()[sid] = {"uid": str(uid), "ts": time.time(), "seen": time.time(),
+                        "ua": request.headers.get("User-Agent", "")[:120]}
+    podcast._save()
+    return sid
+
+
+def _set_session(resp, sid: str) -> None:
+    resp.set_cookie("tvs", sid, max_age=SESSION_DAYS * 86400, httponly=True, secure=True, samesite="Lax")
+
+
+async def http_magic(request: web.Request) -> web.Response:
+    m = _magic.pop(request.match_info["tok"], None)
+    if not m or time.time() - m["ts"] > MAGIC_TTL:
+        raise web.HTTPFound("/")  # expirou: cai na tela de entrar
+    resp = web.HTTPFound(m["next"])
+    _set_session(resp, _new_session(m["uid"], request))
+    raise resp
 
 
 def user_sessions(uid) -> list[tuple[str, dict]]:
@@ -426,12 +466,8 @@ async def http_login_poll(request: web.Request) -> web.Response:
     if not p["uid"]:
         return web.Response(status=202)
     _pending.pop(code)
-    sid = secrets.token_urlsafe(24)
-    _sessions()[sid] = {"uid": p["uid"], "ts": time.time(), "seen": time.time(),
-                        "ua": request.headers.get("User-Agent", "")[:120]}
-    podcast._save()
     resp = web.json_response({"ok": True})
-    resp.set_cookie("tvs", sid, max_age=SESSION_DAYS * 86400, httponly=True, secure=True, samesite="Lax")
+    _set_session(resp, _new_session(p["uid"], request))
     return resp
 
 
@@ -503,6 +539,7 @@ def setup(app: web.Application) -> None:
     app.add_routes([
         web.get("/", http_root),
         web.get("/login/{code}", http_login_poll),
+        web.get("/entrar/{tok}", http_magic),
         web.get("/serie/{slug}", http_serie),
         web.post("/p", http_progress),
         web.get("/sair", http_logout),
