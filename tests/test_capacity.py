@@ -37,3 +37,14 @@ def test_metricas_compactas_com_ranking(monkeypatch):
     txt = stats.report({801: "Fulano (@fulano)", 802: "Beltrano"})
     assert "🩺 Capacidade" in txt and "1. @fulano — 2 (67%)" in txt and "2. Beltrano — 1" in txt
     assert "@fulano" in stats.user_report(801, {801: "Fulano (@fulano)"})
+
+
+def test_alerta_do_volume_nao_dispara_por_lote_de_poucas_horas(monkeypatch):
+    monkeypatch.setattr(monitor, "_disk", lambda p: (3 * GB, 20 * GB))
+    monkeypatch.setattr(capacity, "disk_rate", lambda: None)
+    monitor._disk_hist.clear()
+    for h in range(4):  # +2 GB/hora por 3 h (lote de série)
+        monitor._disk_hist.append((1000 + h * 3600, (1 + 2 * h) * GB))
+    assert monitor._days_to_full() is None          # menos de 12 h de amostra: não extrapola
+    monkeypatch.setattr(capacity, "disk_rate", lambda: 0.5 * GB)
+    assert round(monitor._days_to_full()) == 34     # ritmo de vários dias: 17 GB livres / 0.5 GB/dia

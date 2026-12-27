@@ -18,6 +18,7 @@ STEAL_MAX = float(os.environ.get("ALERT_STEAL_PCT", "30"))       # CPU "roubada"
 RAM_MAX = float(os.environ.get("ALERT_RAM_PCT", "90"))
 DISK_MAX = float(os.environ.get("ALERT_DISK_PCT", "85"))
 DISK_DAYS_MIN = float(os.environ.get("ALERT_DISK_DAYS", "7"))    # alerta se no ritmo atual enche em < N dias
+DISK_TREND_MIN_PCT = float(os.environ.get("ALERT_DISK_TREND_PCT", "50"))  # ...e só se já passou de N% usado
 REALERT_SECONDS = 3600  # não repete o mesmo alerta antes de 1h
 
 _cpu_hist: deque = deque(maxlen=int(CPU_MINUTES * 60 / INTERVAL) or 1)
@@ -73,15 +74,41 @@ def _gb(n: float) -> str:
 
 
 def _days_to_full() -> float | None:
-    """No ritmo das últimas amostras, em quantos dias o /data enche. None = não tá crescendo."""
+    """Em quantos dias o /data enche no ritmo atual. None = não tá crescendo / pouca amostra.
+    Usa o ritmo de vários dias (capacity, sobrevive a deploy) e só cai pro das últimas horas
+    se ele cobrir pelo menos 12 h — senão um lote de episódios de uma noite vira "enche em 4 dias"."""
     d = _disk(DATA_DIR)
-    if not d or len(_disk_hist) < 3:
+    if not d:
         return None
-    (t0, u0), (t1, u1) = _disk_hist[0], _disk_hist[-1]
-    rate = (u1 - u0) / max(t1 - t0, 1)  # bytes/s
-    if rate <= 0:
+    try:
+        import capacity
+        rate_day = capacity.disk_rate()
+    except Exception:
+        rate_day = None
+    if rate_day is None:
+        if len(_disk_hist) < 3 or _disk_hist[-1][0] - _disk_hist[0][0] < 12 * 3600:
+            return None
+        (t0, u0), (t1, u1) = _disk_hist[0], _disk_hist[-1]
+        rate_day = (u1 - u0) / max(t1 - t0, 1) * 86400
+    if rate_day <= 0:
         return None
-    return (d[1] - d[0]) / rate / 86400
+    return (d[1] - d[0]) / rate_day
+
+
+def space_hogs(n: int = 4) -> str:
+    """Quem mais ocupa o volume (por feed)."""
+    try:
+        import podcast
+        rows = []
+        for key, eps in podcast._state["episodes"].items():
+            size = sum(e.get("size", 0) for e in eps)
+            if size:
+                rows.append((size, podcast.feed_name(key) if "." in key else f"feed de {podcast.feed_name(key)}",
+                             len(eps)))
+        rows.sort(reverse=True)
+        return "\n".join(f"• {name}: {_gb(size)} ({cnt} ep)" for size, name, cnt in rows[:n])
+    except Exception:
+        return ""
 
 
 def status_text() -> str:
@@ -99,7 +126,10 @@ def status_text() -> str:
     except Exception:
         pass
     days = _days_to_full()
-    lines.append(f"📈 Volume enche em: {'~%.0f dias' % days if days else 'não tá crescendo'}")
+    lines.append(f"📈 Volume enche em: {'~%.0f dias' % days if days else 'não tá crescendo (ou medindo)'}")
+    hogs = space_hogs()
+    if hogs:
+        lines.append(f"💾 Quem mais ocupa:\n{hogs}")
     lines += ["", f"Alertas: CPU>{CPU_MAX:g}% por {CPU_MINUTES:g}min · RAM>{RAM_MAX:g}% · "
                   f"disco>{DISK_MAX:g}% · enche em <{DISK_DAYS_MIN:g} dias"]
     if _active:
@@ -165,9 +195,17 @@ def _check() -> list[tuple[str, str | None]]:
             _disk_hist.append((now, d[0]))
         _last_disk_sample = now
     days = _days_to_full()
-    events.append(("disk_trend", f"📈 No ritmo das últimas horas, o volume enche em ~{days:.0f} dia(s). "
-                                 "Ajusta o prazo do feed ou aumenta o volume."
-                   if days is not None and days < DISK_DAYS_MIN else None))
+    d = _disk(DATA_DIR)
+    pct = 100 * d[0] / d[1] if d else 0
+    msg = None
+    if days is not None and days < DISK_DAYS_MIN and pct >= DISK_TREND_MIN_PCT:
+        hogs = space_hogs()
+        msg = (f"📈 Volume em {pct:.0f}% ({_gb(d[0])} de {_gb(d[1])}); no ritmo dos últimos dias enche em "
+               f"~{days:.0f} dia(s).\n\n💾 Quem mais ocupa:\n{hogs}\n\n"
+               "Dá pra: 🧹 Remover duplicados na série, apagar/mover episódios, encurtar o prazo do feed "
+               "ou aumentar o volume (Actions → Capacidade)." if hogs else
+               f"📈 Volume em {pct:.0f}%; no ritmo dos últimos dias enche em ~{days:.0f} dia(s).")
+    events.append(("disk_trend", msg))
     return events
 
 
