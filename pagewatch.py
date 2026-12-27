@@ -1,29 +1,23 @@
 """📅 Vigia de página: avisa o admin quando a programação do Bunker (bnkr.in/schedule) muda.
 
-A página só abre logado, então usa o cookie de sessão do admin, guardado como secret do Fly
-(BNKR_COOKIE) — nunca passa pelo chat. Confere de hora em hora (a programação nova costuma sair na
-segunda); quando o texto muda, manda o que entrou. Se o cookie venceu (a página vira a tela de login),
-avisa pra trocar.
+A agenda vem da API do site (/api/v1/schedule-segments) e só responde logado: o bot usa o cookie de
+sessão do admin (secret BNKR_COOKIE no Fly) pra pegar o token em /api/auth/session. Confere de hora em
+hora (a programação nova costuma sair na segunda) e avisa o que entrou. Se o cookie vencer, avisa pra trocar.
 """
 import asyncio
-import difflib
-import hashlib
-import html
 import json
 import logging
 import os
-import re
+import urllib.error
 import urllib.request
 
 from config import ADMIN_ID, DATA_DIR
 
 log = logging.getLogger("x-video-bot.pagewatch")
 
-URL = os.environ.get("BNKR_SCHEDULE_URL", "https://bnkr.in/schedule")
 COOKIE = os.environ.get("BNKR_COOKIE", "").strip()
 POLL_SECONDS = int(os.environ.get("BNKR_POLL_SECONDS", "3600"))
 FILE = DATA_DIR / "pagewatch.json"
-LOGIN_MARKERS = ("Esqueci minha senha", "Entrar - Bunker", "Você sobreviveu lá fora")
 _UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15"
 
 
@@ -39,66 +33,92 @@ def _save(st: dict) -> None:
     FILE.write_text(json.dumps(st, ensure_ascii=False))
 
 
-def page_text(raw: str) -> str:
-    """Texto visível da página (sem scripts/estilos/tags), uma linha por bloco, sem linhas vazias."""
-    raw = re.sub(r"(?is)<(script|style|noscript|svg|head)\b.*?</\1>", " ", raw)
-    raw = re.sub(r"(?i)<br\s*/?>|</(p|div|li|tr|h\d|section|article|td|th)>", "\n", raw)
-    text = html.unescape(re.sub(r"<[^>]+>", " ", raw))
-    lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines()]
-    return "\n".join(ln for ln in lines if ln)
+BASE = os.environ.get("BNKR_BASE", "https://bnkr.in")
+DIAS = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]
 
 
-def fetch() -> str:
-    req = urllib.request.Request(URL, headers={"User-Agent": _UA, "Cookie": COOKIE,
-                                               "Accept": "text/html", "Accept-Language": "pt-BR,pt"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return r.read().decode("utf-8", "replace")
+class Expired(Exception):
+    pass
 
 
-def is_login_page(text: str) -> bool:
-    return any(m in text for m in LOGIN_MARKERS)
+def _get(path: str, headers: dict) -> tuple[int, str]:
+    req = urllib.request.Request(BASE + path, headers={"User-Agent": _UA, "Accept": "application/json", **headers})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, ""
 
 
-def what_changed(old: str, new: str, limit: int = 40) -> str:
-    added = [ln[2:] for ln in difflib.ndiff(old.splitlines(), new.splitlines()) if ln.startswith("+ ")]
-    if not added:
-        return ""
-    more = f"\n… +{len(added) - limit} linha(s)" if len(added) > limit else ""
-    return "\n".join(f"• {a}" for a in added[:limit]) + more
+def fetch_segments() -> list[dict]:
+    """A agenda vem de /api/v1/schedule-segments, que pede o token da sessão (pego em /api/auth/session
+    com o cookie). Sem token = cookie vencido."""
+    st, body = _get("/api/auth/session", {"Cookie": COOKIE})
+    tok = ((json.loads(body or "{}") or {}).get("accessToken") or {}).get("token") if st == 200 else None
+    if not tok:
+        raise Expired()
+    st, body = _get("/api/v1/schedule-segments", {"Authorization": f"Bearer {tok}"})
+    if st == 401:
+        raise Expired()
+    if st != 200:
+        raise RuntimeError(f"agenda respondeu {st}")
+    return json.loads(body)
+
+
+def fmt_segment(seg: dict) -> str:
+    from datetime import date
+    try:
+        d = date.fromisoformat(seg["date"])
+        dia = f"{DIAS[d.weekday()]} {d.day:02d}/{d.month:02d}"
+    except Exception:
+        dia = seg.get("date", "?")
+    cat = (seg.get("liveCategory") or {}).get("label") or (seg.get("podcastShow") or {}).get("title") or ""
+    return f"{dia} {str(seg.get('time', ''))[:5]} · {seg.get('title', '?')}" + (f" ({cat})" if cat and cat != seg.get("title") else "")
+
+
+def schedule_text(segs: list[dict]) -> str:
+    segs = sorted(segs, key=lambda x: (x.get("date", ""), x.get("time", "")))
+    return "\n".join(fmt_segment(x) for x in segs)
+
+
+def _sig(seg: dict) -> str:
+    return f"{seg.get('id')}|{seg.get('updatedAt')}|{seg.get('date')}|{seg.get('time')}|{seg.get('title')}"
 
 
 async def check_once(bot, force: bool = False) -> str:
-    """Confere a página. Devolve um resumo do que aconteceu (pro /programacao)."""
+    """Confere a agenda. Devolve um resumo do que aconteceu (pro /programacao)."""
     if not COOKIE:
         return "sem cookie"
     st = _state()
     try:
-        text = page_text(await asyncio.to_thread(fetch))
-    except Exception as e:
-        log.warning("programação: falha ao buscar: %s", e)
-        return "erro"
-    if is_login_page(text):
+        segs = await asyncio.to_thread(fetch_segments)
+    except Expired:
         if not st.get("expired_warned"):
             st["expired_warned"] = True
             _save(st)
-            await bot.send_message(ADMIN_ID, "🔑 O cookie do Bunker venceu: a página da programação pediu login.\n"
-                                             "Pega um novo (mesmo jeito de antes) e roda no PC:\n"
-                                             "fly secrets set BNKR_COOKIE='…' -a superchoquebot")
+            await bot.send_message(ADMIN_ID, "🔑 O cookie do Bunker venceu (dura ~1 mês). Entra no bnkr.in no Chrome, "
+                                             "copia o cookie de novo (Copy value) e roda no PowerShell:\n"
+                                             "fly secrets set \"BNKR_COOKIE=$(Get-Clipboard)\" -a superchoquebot")
         return "cookie vencido"
-    digest = hashlib.sha256(text.encode()).hexdigest()
-    first = "hash" not in st
-    changed = st.get("hash") != digest
-    old = st.get("text", "")
-    st.update(hash=digest, text=text[:20000], expired_warned=False)
+    except Exception as e:
+        log.warning("programação: falha ao buscar: %s", e)
+        return "erro"
+    sigs = sorted(_sig(x) for x in segs)
+    text = schedule_text(segs)
+    first = "sigs" not in st
+    old = set(st.get("sigs", []))
+    new_ids = {_sig(x) for x in segs} - old
+    st.update(sigs=sigs, text=text, expired_warned=False)
     _save(st)
     if first:
-        await bot.send_message(ADMIN_ID, "📅 Vigiando a programação do Bunker. Quando mudar, eu te aviso aqui.\n"
-                                         f"{URL}", disable_web_page_preview=True)
+        await bot.send_message(ADMIN_ID, f"📅 Vigiando a programação do Bunker. Quando sair coisa nova, eu te aviso.\n\n{text}")
         return "primeira leitura"
-    if changed:
-        diff = what_changed(old, text)
-        await bot.send_message(ADMIN_ID, ("📅 Saiu programação nova no Bunker!\n\n" + (diff or "(mudou, mas só "
-                                          "tirando coisa)") + f"\n\n🔗 {URL}")[:4000], disable_web_page_preview=True)
+    if new_ids:
+        novos = [x for x in segs if _sig(x) in new_ids]
+        msg = ("📅 Programação nova no Bunker!\n\n🆕 " + "\n🆕 ".join(fmt_segment(x) for x in
+               sorted(novos, key=lambda x: (x.get("date", ""), x.get("time", ""))))
+               + f"\n\nSemana completa:\n{text}\n\n🔗 {BASE}/schedule")
+        await bot.send_message(ADMIN_ID, msg[:4000], disable_web_page_preview=True)
         return "mudou"
     return "sem mudança"
 
@@ -121,8 +141,8 @@ async def cmd_schedule(update, context) -> None:
     if update.effective_user.id != ADMIN_ID:
         return
     if not COOKIE:
-        await update.message.reply_text("📅 Falta o cookie do Bunker. No PC: fly secrets set BNKR_COOKIE='…' "
-                                        "-a superchoquebot (como eu te expliquei no chat).")
+        await update.message.reply_text("📅 Falta o cookie do Bunker. No PC, depois de copiar o cookie: "
+                                        'fly secrets set "BNKR_COOKIE=$(Get-Clipboard)" -a superchoquebot')
         return
     res = await check_once(context.bot)
     text = _state().get("text", "")
