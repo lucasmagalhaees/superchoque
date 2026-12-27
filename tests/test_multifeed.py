@@ -111,7 +111,7 @@ def test_pagina_assistir_e_miniatura(tmp_path):
     w = tmp_path / "w"
     w.mkdir()
     msg = asyncio.run(podcast.ingest_video(s, f, w, "Piloto </script>", edit))
-    assert "/v/" in msg
+    assert "/tv/" in msg
     ep = podcast._state["episodes"][s][-1]
     assert podcast._thumb_path(s, ep).exists()
     html = podcast.watch_html(s, podcast._token(s))

@@ -10,6 +10,7 @@ from telegram.ext import (
 
 import feedmodels
 import feedui
+import tv
 import backup
 import breaker
 import jobq
@@ -30,6 +31,7 @@ from handlers import (
 )
 from users import USERS, _names, can
 
+ROUTE_MODULES = (tv,)  # registram rotas web ao importar (/tv, /s)
 log = logging.getLogger("x-video-bot")
 
 

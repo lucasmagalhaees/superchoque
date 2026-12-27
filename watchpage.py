@@ -49,9 +49,15 @@ main{max-width:1100px;margin:auto;padding:4px 14px 60px}
 .ep{flex-direction:column;align-items:stretch;padding:0;gap:8px;background:none!important}
 .ep .num{display:none}.ep .th{width:100%;transition:transform .15s}.ep:hover .th{transform:scale(1.04)}
 .info{padding:0 2px}.hero{min-height:44vh}.hero img.cov{width:150px;height:150px}}
+#nav{position:sticky;top:0;z-index:5;display:none;gap:10px;align-items:center;padding:10px 14px;
+padding-top:max(10px,env(safe-area-inset-top));background:linear-gradient(#000d,#0000)}
+#nav a{color:#fff;text-decoration:none;font-weight:600;background:#ffffff1f;border-radius:999px;padding:7px 14px}
+#nav select{margin-left:auto;max-width:60vw;background:#ffffff1f;color:#fff;border:0;border-radius:999px;padding:7px 12px;font:inherit}
+#nav select option{color:#000}
 #tv{display:none}.en{display:none}@media(min-width:900px){.en{display:inline}}
 #full{display:none;position:fixed;inset:0;z-index:20;background:var(--bg);padding:30px;text-align:center}
 </style></head><body>
+<nav id=nav><a id=back href="#">‹ Minha TV</a><select id=sw aria-label="Trocar de série"></select></nav>
 <section class=hero><div class=bg style="background-image:url('__COVER__')"></div><div class=in>
 <img class=cov src="__COVER__" alt="" onerror="this.remove()">
 <div><h1>__TITLE__</h1><div class=meta id=meta></div><div class=cta>
@@ -68,12 +74,23 @@ const D=__DATA__,K='sc-'+D.token,eps=D.eps;
 const ls={get(k,d){try{return JSON.parse(localStorage.getItem(K+k))??d}catch(e){return d}},
 set(k,v){try{localStorage.setItem(K+k,JSON.stringify(v))}catch(e){}}};
 const $=id=>document.getElementById(id);
+const SP=D.prog||{};  // progresso salvo no servidor (vale em qualquer aparelho)
+function getP(id){return Math.max(ls.get('p'+id,0)||0,SP[id]||0)}
+let lastSync=0;
+function setP(id,t,force){ls.set('p'+id,t);SP[id]=t;const n=Date.now();
+  if(D.save&&(force||n-lastSync>10000)){lastSync=n;const e=eps.find(x=>x.id===id);
+    fetch(D.save,{method:'POST',keepalive:true,headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({ep:id,feed:D.feed,t:Math.round(t),dur:e?e.dur:0})}).catch(()=>{})}}
+if(D.last&&!ls.get('last',null))ls.set('last',D.last);
+if(D.home){$('nav').style.display='flex';$('back').href=D.home;
+  $('sw').innerHTML=D.others.map(o=>`<option value="${o.url}"${o.me?' selected':''}>${o.name.replace(/</g,'&lt;')}</option>`).join('');
+  $('sw').onchange=()=>location.href=$('sw').value;if(D.others.length<2)$('sw').style.display='none'}
 const seasons=[...new Set(eps.map(e=>e.season))];
 let season=ls.get('season',null);if(!seasons.includes(season))season=eps.length?eps[nextUp()].season:1;
 let cur=-1,timer=null;
 function fmt(s){s=Math.floor(s||0);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;
 return h?`${h}h${String(m).padStart(2,'0')}`:`${m} min`}
-function seen(e){const p=ls.get('p'+e.id,0);return e.dur?Math.min(1,p/e.dur):0}
+function seen(e){const p=getP(e.id);return e.dur?Math.min(1,p/e.dur):0}
 function nextUp(){const last=ls.get('last',null);const i=eps.findIndex(e=>e.id===last);
 if(i>=0&&seen(eps[i])<.92)return i;if(i>=0&&i+1<eps.length)return i+1;return 0}
 function draw(){
@@ -99,17 +116,18 @@ function play(i){
   $('vid').style.display=e.video?'block':'none';$('aud').style.display=e.video?'none':'block';
   $('vid').pause();$('aud').pause();const m=media();
   m.src=e.src;if(e.video)m.poster=e.thumb;
-  const at=ls.get('p'+e.id,0);m.onloadedmetadata=()=>{if(at>5&&at<(m.duration||e.dur)-15)m.currentTime=at};
+  const at=getP(e.id);m.onloadedmetadata=()=>{if(at>5&&at<(m.duration||e.dur)-15)m.currentTime=at};
   m.play().catch(()=>{});$('pl').classList.add('on');
   $('pt').textContent=(D.series?`T${e.season}:E${e.ep} · `:'')+e.title;$('nb').style.display=i+1<eps.length?'':'none';
   $('nx').style.display='none';clearInterval(timer);
-  timer=setInterval(()=>{if(!m.paused)ls.set('p'+e.id,m.currentTime);
+  m.onpause=()=>setP(e.id,m.currentTime,true);
+  timer=setInterval(()=>{if(!m.paused)setP(e.id,m.currentTime);
     const left=(m.duration||0)-m.currentTime;
     if(i+1<eps.length&&m.duration&&left<20&&left>0){$('nx').style.display='block';$('nx').textContent=`Próximo episódio em ${Math.ceil(left)}s ⏭`}
     else $('nx').style.display='none'},1000);
   if(document.fullscreenEnabled&&e.video&&innerWidth<800)m.requestFullscreen?.().catch(()=>{});
 }
-function close(){const m=media();if(eps[cur])ls.set('p'+eps[cur].id,m.currentTime);m.pause();clearInterval(timer);$('pl').classList.remove('on');draw()}
+function close(){const m=media();if(eps[cur])setP(eps[cur].id,m.currentTime,true);m.pause();clearInterval(timer);$('pl').classList.remove('on');draw()}
 // 📺 TV: AirPlay (Safari no iPhone/Mac) ou Chromecast/Smart TV (Chrome no Android, Remote Playback API)
 function tvSetup(){const v=$('vid'),b=$('tv');
   if(window.WebKitPlaybackTargetAvailabilityEvent){
@@ -121,17 +139,19 @@ function tvSetup(){const v=$('vid'),b=$('tv');
   }}
 tvSetup();
 $('cl').onclick=close;$('nb').onclick=()=>play(cur+1);$('nx').onclick=()=>play(cur+1);
-['vid','aud'].forEach(id=>$(id).addEventListener('ended',()=>{ls.set('p'+eps[cur].id,eps[cur].dur);if(cur+1<eps.length)play(cur+1);else close()}));
+['vid','aud'].forEach(id=>$(id).addEventListener('ended',()=>{setP(eps[cur].id,eps[cur].dur,true);if(cur+1<eps.length)play(cur+1);else close()}));
 document.addEventListener('keydown',k=>{if(k.key==='Escape'&&$('pl').classList.contains('on'))close()});
 setInterval(()=>fetch('/v/'+D.token+'/ping',{method:'POST'}).then(r=>{
   if(r.status===429){media().pause();$('full').style.display='block'}else $('full').style.display='none'}).catch(()=>{}),30000);
 draw();
+if(D.start){const i=eps.findIndex(e=>e.id===D.start);if(i>=0)play(i)}
 </script></body></html>"""
 
 _TAG = re.compile(r"^T\d+E\d+\s*·\s*")
 
 
-def render(name: str, token: str, series: bool, eps: list[dict], cover: str, now: float) -> str:
+def render(name: str, token: str, series: bool, eps: list[dict], cover: str, now: float,
+           extra: dict | None = None) -> str:
     """eps: episódios do feed (como guardados). Devolve o HTML pronto."""
     if series:
         eps = sorted(eps, key=lambda e: (e.get("season", 1), e.get("episode", 0), e["ts"]))
@@ -145,6 +165,7 @@ def render(name: str, token: str, series: bool, eps: list[dict], cover: str, now
                  "thumb": f"/thumb/{token}/{e['id']}.jpg", "new": now - e["ts"] < 3 * 86400}
                 for i, e in enumerate(eps)],
     }
+    data.update(extra or {})  # home, others, save, prog, last, start, feed (página /tv)
     js = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
     return (_TPL.replace("__TITLE__", escape(name)).replace("__COVER__", escape(cover, quote=True))
             .replace("__DATA__", js))
