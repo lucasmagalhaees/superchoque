@@ -662,9 +662,16 @@ async def on_media_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         except Exception:
             pass
         return
+    if kind == "rf":  # 🎧 episódio novo de RSS seguido → meu feed
+        import follows
+        if not can(uid, "audio"):
+            await q.answer("🔒 Sem permissão de feed.", show_alert=True)
+            return
+        await follows.to_feed_button(q, context, uid, rest[0], rest[1])
+        return
     if kind == "un":  # parar de seguir canal
         import follows
-        await follows.unfollow_button(q, uid, rest[0])
+        await follows.unfollow_button(q, uid, ":".join(rest))
         return
     if kind == "pg":  # ⭐ post sem vídeo pro favorito
         import posts
