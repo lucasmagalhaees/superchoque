@@ -245,6 +245,15 @@ def watch_url(key) -> str:
     return f"{PUBLIC_URL}/v/{_token(key)}"
 
 
+def nice_url(key) -> str:
+    """Link bonito pra assistir: /s/<nome> (pública) ou /tv/<chave>/<nome>."""
+    try:
+        import tv
+        return tv.series_url(key)
+    except Exception:
+        return watch_url(key)
+
+
 def _delete_episode(uid: str, ep: dict) -> None:
     (MEDIA_DIR / uid / ep["file"]).unlink(missing_ok=True)
     (MEDIA_DIR / uid / f"{ep['id']}.jpg").unlink(missing_ok=True)
@@ -890,8 +899,8 @@ def watch_html(key: str, token: str) -> str:
     return watchpage.render(feed_name(key), token, is_series(key), eps, cover, time.time())
 
 
-async def http_watch(request: web.Request) -> web.StreamResponse:
-    token = request.match_info["token"]
+async def http_watch(request: web.Request, token: str | None = None) -> web.StreamResponse:
+    token = token or request.match_info["token"]
     key = _uid_by_token(token)
     if not key:
         raise web.HTTPNotFound()
@@ -1496,7 +1505,7 @@ async def ingest_video(key: str, src: Path, workdir: Path, title: str, edit, uni
     prune(key)
     _save()
     await asyncio.to_thread(make_thumb, key, eps[-1])
-    return (f"📺 “{feed_name(key)}” · T{s}E{n}: {title[:80]}\n\n▶️ Assistir: {watch_url(key)}\n\n"
+    return (f"📺 “{feed_name(key)}” · T{s}E{n}: {title[:80]}\n\n▶️ Assistir: {nice_url(key)}\n\n"
             "Próximo vídeo que você mandar vira o episódio seguinte. Nova temporada: /temporada")
 
 

@@ -7,6 +7,7 @@ from telegram.ext import ContextTypes
 
 import jobq
 import podcast
+import tv
 from config import ADMIN_ID
 from users import can, is_allowed
 
@@ -38,7 +39,8 @@ def feed_page(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     lines = [
         ("📺 " if series else "🎧 ") + (podcast.feed_name(k) if "." in k else "Seu feed"),
         "",
-        f"▶️ Assistir no navegador: {podcast.watch_url(k)}",
+        f"▶️ Assistir: {podcast.nice_url(k)}",
+        f"🍿 Minha TV (todas as séries): {tv.home_url(uid)}",
         f"🔗 Feed (app de podcast): {podcast.feed_url(k)}",
         "",
     ]
