@@ -12,7 +12,15 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: ffmpeg
+        timeout-minutes: 6  # o mirror do Ubuntu às vezes trava; falha rápido em vez de prender o deploy
+        run: |
+          for i in 1 2 3; do
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && \
+            sudo apt-get -o Acquire::http::Timeout=30 install -y --no-install-recommends ffmpeg && break
+            sleep 10
+          done
+          ffmpeg -version | head -1
       - run: pip install -r requirements-dev.txt
       - run: python -m pyflakes *.py tests/*.py
       - run: python -m pytest -q
