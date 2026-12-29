@@ -8,6 +8,7 @@ from telegram.ext import (
     MessageHandler, filters,
 )
 
+import ytdlp_update  # tem que vir antes de qualquer import do yt_dlp
 import feedmodels
 import feedui
 import pagewatch
@@ -63,6 +64,7 @@ async def post_init(app) -> None:
     asyncio.get_running_loop().create_task(follows.follow_loop(app))
     asyncio.get_running_loop().create_task(pagewatch.watch_loop(app))
     asyncio.get_running_loop().create_task(pagewatch.remind_loop(app))
+    asyncio.get_running_loop().create_task(ytdlp_update.daily_loop(app))
     await jobq.resume(app.bot)  # retoma o que um deploy/restart interrompeu
     # menu de comandos do "/": usuários veem o básico, o admin vê tudo
     from telegram import BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat
@@ -150,6 +152,7 @@ def main() -> None:
     app.add_handler(CommandHandler("seguir", only_allowed(follows.cmd_follow)))  # checa yt/audio lá dentro
     app.add_handler(CommandHandler("seguindo", only_allowed(follows.cmd_following)))
     app.add_handler(CommandHandler("programacao", pagewatch.cmd_schedule))
+    app.add_handler(CommandHandler("ytdlp", ytdlp_update.cmd_ytdlp))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     # botões dos usuários (qualidade, só o áudio, pro feed) antes do roteador geral
     app.add_handler(CallbackQueryHandler(on_media_button, pattern=r"^(q|va|vf|uq|uc|uf|fg|pg|gf|st|sv|rs|sr|sp|un|rf):"))
