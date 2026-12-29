@@ -398,6 +398,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             pass
         return
 
+    if data == "ytu":  # 🔄 atualizar yt-dlp
+        import ytdlp_update
+        await ytdlp_update.on_button(q, context)
+        return
     if data.startswith("bk:"):  # 🔔 lembrete da programação do Bunker
         import pagewatch
         await pagewatch.on_button(q, context, data)

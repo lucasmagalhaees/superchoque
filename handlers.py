@@ -404,12 +404,13 @@ async def _download_health(bot, source: str, ok: bool) -> None:
     """Vários erros seguidos numa fonte = provavelmente o site mudou: avisa o admin."""
     if stats.record_outcome(source, ok):
         try:
+            import ytdlp_update
             await bot.send_message(
                 ADMIN_ID,
                 f"🚨 Os últimos {stats.FAIL_STREAK} downloads do {SOURCE_NAMES.get(source, source)} falharam.\n"
                 "Geralmente é o site mudando algo e o yt-dlp precisando de atualização.\n\n"
-                "Pra atualizar agora: GitHub → Actions → Deploy → Run workflow "
-                "(o deploy sempre puxa o yt-dlp mais novo; toda segunda isso já roda sozinho).")
+                f"yt-dlp atual: {ytdlp_update.current()} (atualiza sozinho todo dia às {ytdlp_update.UPDATE_HOUR}h).",
+                reply_markup=_kb([[_btn("🔄 Atualizar o yt-dlp agora", "ytu")]]))
         except Exception:
             log.warning("não consegui mandar o alerta de downloads")
 

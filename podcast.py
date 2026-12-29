@@ -1012,7 +1012,8 @@ async def http_cover(request: web.Request) -> web.StreamResponse:
 
 
 async def http_health(request: web.Request) -> web.Response:
-    return web.Response(text="ok")
+    import ytdlp_update
+    return web.Response(text=f"ok yt-dlp={ytdlp_update.current()}")
 
 
 TMP_PREFIXES = ("xvid_", "xaud_", "xfeed_", "pod_", "opt_", "cut_", "conv_", "stt_")
