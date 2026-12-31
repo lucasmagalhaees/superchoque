@@ -219,6 +219,14 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.args = text.split()[1:]
         await follows.cmd_follow(update, context)
         return
+    import redcircle
+    rc = redcircle.find(text)
+    if rc and not find_links(text):
+        if not can(update.effective_user.id, "audio"):
+            await update.message.reply_text("🔒 Sem permissão de feed/podcast.")
+            return
+        await redcircle.handle(update, context, *rc)
+        return
     links = find_links(text)
     if not links:
         rss = re.search(r"https?://\S+", text)

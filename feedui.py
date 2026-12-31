@@ -14,7 +14,7 @@ from users import can, is_allowed
 log = logging.getLogger("x-video-bot.feedui")
 
 PAGE_SIZE = 8
-USER_PREFIXES = ("myopt", "noop_user", "ep:", "epl:", "mq:", "mql", "mfz", "fd:", "tvok:", "tvno", "tvout")
+USER_PREFIXES = ("myopt", "noop_user", "ep:", "epl:", "mq:", "mql", "mfz", "fd:", "tvok:", "tvno", "tvout", "rc:")
 
 
 def _btn(text: str, data: str) -> InlineKeyboardButton:
@@ -215,6 +215,10 @@ async def on_user_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await q.answer()
         await q.message.reply_text("🧊 Qual o nome desse modelo? Manda o nome aqui (ou “cancelar”).")
         return
+    if data.startswith("rc:"):
+        import redcircle
+        await redcircle.on_button(update, context, data)
+        return
     if data.startswith(("tvok:", "tvno")):
         await tv.on_login_button(update, context)
         return
@@ -383,6 +387,8 @@ async def on_feed_name_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await update.message.reply_text(f"✏️ Agora se chama “{name[:80]}”. Atualiza o feed no app.")
     else:
         k = podcast.create_feed(uid, name, pend)
+        import redcircle
+        await redcircle.after_feed_created(context, uid, k)
         what = "📺 Série" if pend == "series" else "🎧 Feed"
         how = ("Manda os vídeos aqui (ou toca em 📺 embaixo de um vídeo do bot): cada um vira o próximo episódio "
                "da temporada 1. Nova temporada: /temporada 2. Capa: manda uma foto."
