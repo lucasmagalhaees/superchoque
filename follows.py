@@ -202,11 +202,14 @@ async def cmd_follow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 async def _follow_rss(update: Update, url: str) -> None:
-    uid = update.effective_user.id
+    await follow_rss(update.get_bot(), update.effective_user.id, update.effective_chat.id, url)
+
+
+async def follow_rss(bot, uid: int, chat_id: int, url: str) -> None:
     if not can(uid, "audio"):
-        await update.message.reply_text("🔒 Sem permissão de feed/podcast.")
+        await bot.send_message(chat_id, "🔒 Sem permissão de feed/podcast.")
         return
-    msg = await update.message.reply_text("📡 Lendo o feed…")
+    msg = await bot.send_message(chat_id, "📡 Lendo o feed…")
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
             title, items = await fetch_feed(s, url)
@@ -343,11 +346,6 @@ def _short(gid: str) -> str:
 
 async def to_feed_button(q, context, uid: int, fid: str, iid: str) -> None:
     """🎧 Pôr no meu feed: baixa o áudio do episódio e põe no feed ativo (ou no principal)."""
-    import tempfile
-    from pathlib import Path
-
-    import podcast
-    from progress import Progress
     ch = _all().get("rss:" + fid)
     it = (ch or {}).get("recent", {}).get(iid)
     if not it or not it.get("enclosure"):
@@ -358,7 +356,20 @@ async def to_feed_button(q, context, uid: int, fid: str, iid: str) -> None:
         await q.answer(blocked, show_alert=True)
         return
     await q.answer("🎧 Baixando…")
-    msg = await context.bot.send_message(uid, f"🎧 Baixando “{it['title'][:60]}”…")
+    await import_audio(context.bot, uid, it["enclosure"], it["title"], it.get("mime"), "rss:" + iid)
+
+
+async def import_audio(bot, uid: int, url: str, title: str, mime: str | None, unique: str, key: str | None = None) -> None:
+    """Baixa um áudio (link direto) com barra de progresso e põe no feed `key` (padrão: o ativo, ou o
+    principal se o ativo for série)."""
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    import downloader
+    import podcast
+    from progress import Progress
+    msg = await bot.send_message(uid, f"🎧 Baixando “{title[:60]}”…")
 
     async def edit(t, **kw):
         try:
@@ -367,24 +378,22 @@ async def to_feed_button(q, context, uid: int, fid: str, iid: str) -> None:
             pass
     workdir = Path(tempfile.mkdtemp(prefix="pod_"))
     try:
-        import downloader
-        ext = "mp3" if "mpeg" in it.get("mime", "") or it["enclosure"].split("?")[0].endswith(".mp3") else \
-            (it["enclosure"].split("?")[0].rsplit(".", 1)[-1][:4] or "mp3")
+        path = url.split("?")[0]
+        ext = "mp3" if "mpeg" in (mime or "") or path.endswith(".mp3") else (path.rsplit(".", 1)[-1][:4] or "mp3")
         src = workdir / f"ep.{ext}"
-        async with Progress(edit, title=f"🎧 {it['title'][:60]}") as pr:
+        async with Progress(edit, title=f"🎧 {title[:60]}") as pr:
             pr.set("⏬ Baixando o episódio…", 0.0)
-            await asyncio.to_thread(downloader._http_download, it["enclosure"], src, pr.cb("⏬ Baixando o episódio…"))
-        key = podcast.active_feed(uid)
-        if podcast.is_series(key):
-            key = str(uid)
-        text = await podcast.ingest(key, src, workdir, ext, it.get("mime") or "audio/mpeg", it["title"], edit,
-                                    unique="rss:" + iid)
+            await asyncio.to_thread(downloader._http_download, url, src, pr.cb("⏬ Baixando o episódio…"))
+        if key is None:
+            key = podcast.active_feed(uid)
+            if podcast.is_series(key):
+                key = str(uid)
+        text = await podcast.ingest(key, src, workdir, ext, mime or "audio/mpeg", title, edit, unique=unique)
         await edit(text, disable_web_page_preview=True)
     except Exception:
-        log.exception("falha ao pôr episódio do RSS no feed")
+        log.exception("falha ao baixar áudio pro feed")
         await edit("❌ Não consegui baixar esse episódio.")
     finally:
-        import shutil
         shutil.rmtree(workdir, ignore_errors=True)
 
 
